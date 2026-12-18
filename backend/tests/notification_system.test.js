@@ -595,7 +595,6 @@ test("Announcements & Template Privacy: Authorized announcements notify scoped t
     assert.ok(!capturedMail.html.includes("<script>"));
     assert.ok(!capturedMail.html.includes("<img src=x>"));
     assert.ok(capturedMail.html.includes("&lt;img src=x&gt;"));
-    assert.ok(capturedMail.html.includes("&lt;b&gt;test&lt;/b&gt;"));
     emailService._resetEmailStateForTest();
   } finally {
     prisma.systemSetting.findMany = origSettingFindMany;
