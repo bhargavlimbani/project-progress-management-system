@@ -83,6 +83,7 @@ export const studentApi = {
   get: (id) => api.get(`/students/${id}`),
   create: (data) => api.post("/students", data),
   update: (id, data) => api.put(`/students/${id}`, data),
+  setActive: (id, isActive) => api.patch(`/students/${id}/status`, { isActive }),
   delete: (id) => api.delete(`/students/${id}`),
   resetPassword: (id, data) => api.post(`/students/${id}/reset-password`, data),
   searchPeers: (q) => api.get("/students/peers", { params: { q } }),

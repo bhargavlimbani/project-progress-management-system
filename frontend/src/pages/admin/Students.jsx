@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import toast from "react-hot-toast";
 import {
   GraduationCap, Plus, Pencil, Trash2, KeyRound, Download, Upload, List,
-  Mail, Phone, FolderKanban, ShieldCheck, ShieldAlert,
+  Mail, Phone, FolderKanban, ShieldCheck, ShieldAlert, UserCheck, UserX,
 } from "lucide-react";
 import { studentApi, academicApi } from "../../services/index.js";
 import { useApi, useApiAll } from "../../hooks/useApi.js";
@@ -93,6 +93,16 @@ function Roster() {
   const [newPassword, setNewPassword] = useState("");
   const [saving, setSaving] = useState(false);
   const [exporting, setExporting] = useState(false);
+
+  const toggleActive = async (student) => {
+    try {
+      await studentApi.setActive(student.id, !student.isActive);
+      toast.success(student.isActive ? "Student account deactivated." : "Student account activated.");
+      refetch();
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    }
+  };
 
   // Reset to page 1 whenever the query narrows.
   useEffect(() => {
@@ -287,10 +297,19 @@ function Roster() {
       key: "actions",
       label: "Actions",
       align: "right",
-      width: 150,
+      width: 180,
       sortable: false,
       render: (s) => (
         <div className="flex gap-2" style={{ justifyContent: "flex-end" }}>
+          <button
+            type="button"
+            className="btn-icon-sm"
+            title={s.isActive ? "Deactivate account" : "Activate account"}
+            onClick={() => toggleActive(s)}
+            style={{ color: s.isActive ? "var(--yellow-400)" : "var(--green-400)" }}
+          >
+            {s.isActive ? <UserX size={15} /> : <UserCheck size={15} />}
+          </button>
           <button
             type="button"
             className="btn-icon-sm"

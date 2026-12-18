@@ -6,12 +6,65 @@ const { env } = require("../config/env");
 let ioInstance = null;
 
 /**
+ * Verify Socket.IO handshake JWT and confirm the account exists and is active.
+ */
+async function authenticateSocketHandshake(socket, next) {
+  const token =
+    socket.handshake?.auth?.token ||
+    socket.handshake?.headers?.authorization?.replace(/^Bearer /, "");
+
+  if (!token) return next(new Error("Authentication required."));
+
+  let payload;
+  try {
+    payload = jwt.verify(token, env.jwt.accessSecret);
+  } catch {
+    return next(new Error("Invalid or expired token."));
+  }
+
+  try {
+    const account =
+      payload.role === "STUDENT"
+        ? await prisma.student.findUnique({
+            where: { id: payload.id },
+            select: { id: true, email: true, name: true, enrollmentNumber: true, isActive: true },
+          })
+        : await prisma.user.findUnique({
+            where: { id: payload.id },
+            select: { id: true, email: true, name: true, role: true, isActive: true },
+          });
+
+    if (!account) return next(new Error("Account no longer exists."));
+    if (!account.isActive) return next(new Error("Your account has been deactivated."));
+
+    socket.user =
+      payload.role === "STUDENT"
+        ? {
+            id: account.id,
+            email: account.email,
+            name: account.name,
+            enrollmentNumber: account.enrollmentNumber,
+            role: "STUDENT",
+          }
+        : {
+            id: account.id,
+            email: account.email,
+            name: account.name,
+            role: account.role,
+          };
+    next();
+  } catch {
+    next(new Error("Authentication check failed."));
+  }
+}
+
+/**
  * Socket.IO with the same auth model as the REST API.
  *
  * The previous implementation trusted whatever userId a client emitted on
  * `join`, which let anyone subscribe to another user's notification channel.
  * Here the identity comes from a verified JWT during the handshake, and room
- * membership is checked against the database before a client is joined.
+ * membership and account active state are checked against the database.
  */
 function initSocket(server) {
   const io = new Server(server, {
@@ -23,20 +76,7 @@ function initSocket(server) {
   ioInstance = io;
 
   // ── Handshake auth ───────────────────────────────────────────────────────
-  io.use((socket, next) => {
-    const token =
-      socket.handshake.auth?.token ||
-      socket.handshake.headers?.authorization?.replace(/^Bearer /, "");
-
-    if (!token) return next(new Error("Authentication required."));
-
-    try {
-      socket.user = jwt.verify(token, env.jwt.accessSecret);
-      next();
-    } catch {
-      next(new Error("Invalid or expired token."));
-    }
-  });
+  io.use(authenticateSocketHandshake);
 
   io.on("connection", (socket) => {
     const { id: userId, role } = socket.user;
@@ -111,4 +151,4 @@ function emitToUser(io, userId, event, payload) {
   targetIo.to(`user:${userId}`).emit(event, payload);
 }
 
-module.exports = { initSocket, getIo, emitToUser };
+module.exports = { initSocket, getIo, emitToUser, authenticateSocketHandshake };

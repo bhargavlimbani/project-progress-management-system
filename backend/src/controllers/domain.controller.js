@@ -1,4 +1,5 @@
 const prisma = require("../config/prisma");
+const { SAFE_USER_SELECT } = require("../utils/safeFields");
 
 async function getDomains(req, res, next) {
   try {
@@ -6,7 +7,7 @@ async function getDomains(req, res, next) {
       orderBy: { name: "asc" },
       include: {
         _count: { select: { mentors: true, projects: true } },
-        mentors: { include: { mentor: { include: { user: true } } } },
+        mentors: { include: { mentor: { include: { user: { select: SAFE_USER_SELECT } } } } },
       },
     });
     res.json(domains);

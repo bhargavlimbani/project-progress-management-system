@@ -76,7 +76,7 @@ async function updateFaculty(req, res, next) {
     const { id } = req.params;
     const { name, email, designation, mobile, isActive, subjectIds } = req.body;
 
-    const faculty = await prisma.faculty.findUnique({ where: { id }, include: { user: true } });
+    const faculty = await prisma.faculty.findUnique({ where: { id }, include: { user: { select: SAFE_USER_SELECT } } });
     if (!faculty) return res.status(404).json({ message: "Faculty not found." });
 
     await prisma.$transaction(async (tx) => {
@@ -101,7 +101,7 @@ async function updateFaculty(req, res, next) {
 
     const updated = await prisma.faculty.findUnique({
       where: { id },
-      include: { user: true, subjects: { include: { subject: true } } },
+      include: { user: { select: SAFE_USER_SELECT }, subjects: { include: { subject: true } } },
     });
     res.json(updated);
   } catch (err) { next(err); }

@@ -138,38 +138,14 @@ Runs on <http://localhost:5173>. `VITE_API_URL` defaults to the backend above; c
 
 ---
 
-## Accounts
+## Accounts & Access Provisioning
 
-### Administrators
+Initial administrator, faculty, mentor, and student accounts for local development are provisioned by `npm run seed` (or reset via `node prisma/resetToAdmins.js --apply`).
 
-Two administrator accounts exist. Both are created by `npm run seed` and by
-`node prisma/resetToAdmins.js --apply`.
+- Default credentials are **never** documented here for security. Rotate all local/seed account passwords, database credentials, JWT secrets, and SMTP passwords immediately before deploying to any shared or production environment.
+- System Owner break-glass accounts use `User.isHidden = true`, which keeps them out of all staff directories, global search results, audit feeds, and dashboard activity logs via `backend/src/utils/visibility.js`.
 
-| | Email | Password | Visible in the UI |
-|---|---|---|---|
-| Department Admin | `chandrasinh.parmar@marwadieducation.edu.in` | `admin@123` | Yes |
-| System Owner | `limbanibhargavmaheshbhai@gmail.com` | `Zfld@262` | **No** |
-
-The System Owner is a break-glass account: it signs in and has full admin
-rights, but `User.isHidden = true` keeps it out of every listing — the staff
-directory, global search, the audit feed and the dashboard's Recent Activity.
-That single rule lives in `backend/src/utils/visibility.js`; any new listing
-endpoint composes `VISIBLE_USER` or `VISIBLE_USER_RELATION` rather than
-re-implementing it.
-
-Change both passwords before this is used for real.
-
-### Demo faculty / mentor / student
-
-`npm run seed` also creates demo staff and students for exploring the system:
-
-| Role | Email | Password |
-|---|---|---|
-| Faculty | `faculty@sapms.com` | `Faculty@123` |
-| Mentor | `mentor@sapms.com` | `Mentor@123` |
-| Student | `student@sapms.com` | `Student@123` |
-
-Alongside them it seeds an academic year, semesters, subjects with milestone
+Seeded datasets include an academic year, semesters, subjects with milestone
 templates and marking schemes, domains, eight students, projects at various
 stages, weekly submissions with reviews, documents with version history, a
 completed evaluation and notifications.
