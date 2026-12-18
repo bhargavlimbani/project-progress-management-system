@@ -120,8 +120,25 @@ enum NotificationType {
   PRESENTATION_REMINDER
   MARKS_PUBLISHED
   PRIVATE_FEEDBACK
+  ATTENDANCE_ALERT
   ANNOUNCEMENT
   GENERAL
+}
+
+enum AttendanceStatus {
+  PRESENT
+  ABSENT
+  LEAVE
+  NOT_MARKED
+}
+
+enum AttendanceType {
+  DAILY
+  REVIEW_1
+  REVIEW_2
+  FINAL_REVIEW
+  MENTOR_MEETING
+  FACULTY_MEETING
 }
 
 enum MeetingStatus {
@@ -186,6 +203,8 @@ model User {
   notifications            Notification[]
   sentMessages             Message[]                    @relation("SentMessages")
   conversationParticipants ConversationParticipant[]
+  recordedDailyAttendances AttendanceRecord[]           @relation("DailyAttendanceRecordedBy")
+  recordedProjectAttendances ProjectAttendance[]        @relation("ProjectAttendanceRecordedBy")
 }
 
 model Admin {
@@ -266,6 +285,7 @@ model Subject {
   evaluationCriteria EvaluationCriteria[]
   milestoneTemplates MilestoneTemplate[]
   attendanceRecords  AttendanceRecord[]
+  projectAttendances ProjectAttendance[]
 }
 
 model FacultySubject {
@@ -359,6 +379,7 @@ model Student {
   activityLogs       StudentActivityLog[]
   studentEvaluations StudentEvaluation[]
   attendanceRecords  AttendanceRecord[]
+  projectAttendances ProjectAttendance[]
 
   @@index([academicYearId, semesterId])
 }
@@ -396,8 +417,9 @@ model Project {
   conversations  Conversation[]
   meetings       Meeting[]
   presentations  Presentation[]
-  evaluations    Evaluation[]
-  activityLogs   ActivityLog[]
+  evaluations        Evaluation[]
+  activityLogs       ActivityLog[]
+  projectAttendances ProjectAttendance[]
 
   @@index([subjectId, academicYearId])
   @@index([facultyId])
@@ -690,6 +712,8 @@ model Meeting {
   reminder1hSentAt  DateTime?
   completedAt       DateTime?
   createdAt         DateTime      @default(now())
+
+  attendances       ProjectAttendance[]
 }
 
 // ─────────────────────────────────────────────
@@ -712,6 +736,8 @@ model Presentation {
   reminder24hSentAt DateTime?
   reminder1hSentAt  DateTime?
   createdAt         DateTime         @default(now())
+
+  attendances       ProjectAttendance[]
 }
 
 // ─────────────────────────────────────────────
@@ -848,19 +874,60 @@ model SystemSetting {
   updatedAt   DateTime @updatedAt
 }
 
-// Attendance tracking
+// Attendance tracking (Daily subject roll-call, preserved & extended)
 model AttendanceRecord {
-  id        String   @id @default(uuid())
-  studentId String
-  student   Student  @relation(fields: [studentId], references: [id], onDelete: Cascade)
-  subjectId String
-  subject   Subject  @relation(fields: [subjectId], references: [id], onDelete: Cascade)
-  date      DateTime
-  isPresent Boolean  @default(true)
-  remarks   String?
-  createdAt DateTime @default(now())
+  id             String           @id @default(uuid())
+  studentId      String
+  student        Student          @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  subjectId      String
+  subject        Subject          @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  date           DateTime
+  isPresent      Boolean          @default(true)
+  status         AttendanceStatus @default(NOT_MARKED)
+  attendanceType AttendanceType   @default(DAILY)
+  remarks        String?
+  recordedById   String?
+  recordedBy     User?            @relation("DailyAttendanceRecordedBy", fields: [recordedById], references: [id], onDelete: SetNull)
+  recordedByRole Role?
+  createdAt      DateTime         @default(now())
+  updatedAt      DateTime         @default(now()) @updatedAt
 
   @@unique([studentId, subjectId, date])
+  @@index([subjectId, date])
+  @@index([studentId, date])
+}
+
+// Project Review & Meeting Attendance (Review 1, Review 2, Final Review, Mentor/Faculty Meetings)
+model ProjectAttendance {
+  id               String           @id @default(uuid())
+  studentId        String
+  student          Student          @relation(fields: [studentId], references: [id], onDelete: Cascade)
+  subjectId        String
+  subject          Subject          @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  projectId        String
+  project          Project          @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  attendanceType   AttendanceType
+  scheduledEventId String
+  presentationId   String?
+  presentation     Presentation?    @relation(fields: [presentationId], references: [id], onDelete: SetNull)
+  meetingId        String?
+  meeting          Meeting?         @relation(fields: [meetingId], references: [id], onDelete: SetNull)
+  status           AttendanceStatus @default(NOT_MARKED)
+  sessionAt        DateTime
+  timeZone         String           @default("Asia/Kolkata")
+  remarks          String?
+  recordedById     String?
+  recordedBy       User?            @relation("ProjectAttendanceRecordedBy", fields: [recordedById], references: [id], onDelete: SetNull)
+  recordedByRole   Role?
+  createdAt        DateTime         @default(now())
+  updatedAt        DateTime         @default(now()) @updatedAt
+
+  @@unique([studentId, scheduledEventId, attendanceType])
+  @@index([projectId, attendanceType, sessionAt])
+  @@index([studentId, sessionAt])
+  @@index([subjectId, sessionAt])
+  @@index([presentationId])
+  @@index([meetingId])
 }
 
 // ─────────────────────────────────────────────

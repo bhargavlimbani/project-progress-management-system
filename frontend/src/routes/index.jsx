@@ -48,6 +48,7 @@ const Meetings = lazy(() => import("../pages/mentor/Meetings.jsx"));
 const StudentDashboard = lazy(() => import("../pages/student/StudentDashboard.jsx"));
 const MyProjects = lazy(() => import("../pages/student/MyProjects.jsx"));
 const StudentProgress = lazy(() => import("../pages/student/Progress.jsx"));
+const StudentAttendance = lazy(() => import("../pages/student/StudentAttendance.jsx"));
 
 /* ────────────────────────────────────────────────────────────────────────── */
 
@@ -226,6 +227,7 @@ export default function AppRoutes() {
           <Route path="reviews" element={<WeeklyReviews />} />
           <Route path="reviews/:id" element={<WeeklyReviews />} />
           <Route path="meetings" element={<Meetings />} />
+          <Route path="attendance" element={<Attendance />} />
           <Route path="documents" element={<DocumentReviews />} />
           <Route path="notifications" element={<Notifications />} />
           <Route path="chat" element={<Chat />} />
@@ -249,7 +251,7 @@ export default function AppRoutes() {
           <Route path="progress" element={<StudentProgress />} />
           <Route path="documents" element={<MyProjects />} />
           <Route path="presentations" element={<Presentations />} />
-          <Route path="attendance" element={<Attendance />} />
+          <Route path="attendance" element={<StudentAttendance />} />
           <Route path="chat" element={<Chat />} />
           <Route path="notifications" element={<Notifications />} />
           <Route path="profile" element={<Settings />} />

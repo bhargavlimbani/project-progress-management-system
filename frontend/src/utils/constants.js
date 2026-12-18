@@ -120,8 +120,25 @@ export const NOTIFICATION_TONE = {
   PRESENTATION_REMINDER: "yellow",
   MARKS_PUBLISHED: "green",
   PRIVATE_FEEDBACK: "purple",
+  ATTENDANCE_ALERT: "yellow",
   ANNOUNCEMENT: "blue",
   GENERAL: "gray",
+};
+
+export const ATTENDANCE_STATUS_META = {
+  PRESENT: { label: "Present", tone: "green" },
+  ABSENT: { label: "Absent", tone: "red" },
+  LEAVE: { label: "Approved Leave", tone: "yellow" },
+  NOT_MARKED: { label: "Not Marked", tone: "gray" },
+};
+
+export const ATTENDANCE_TYPE_LABELS = {
+  DAILY: "Daily Attendance",
+  REVIEW_1: "Review 1",
+  REVIEW_2: "Review 2",
+  FINAL_REVIEW: "Final Review",
+  MENTOR_MEETING: "Mentor Meeting",
+  FACULTY_MEETING: "Faculty Meeting",
 };
 
 /**

@@ -248,6 +248,21 @@ export const attendanceApi = {
   record: (data) => api.post("/attendance", data),
   summary: (subjectId) => api.get(`/attendance/summary/${subjectId}`),
   getStudents: (subjectId) => api.get(`/attendance/students/${subjectId}`),
+  getDailySheet: (params) => api.get("/attendance/daily", { params }),
+  recordDaily: (data) => api.post("/attendance/daily", data),
+  getProjectEvents: (params) => api.get("/attendance/project-events", { params }),
+  getProjectSheet: (params) => api.get("/attendance/project-sheet", { params }),
+  recordProject: (data) => api.post("/attendance/project", data),
+  getHistory: (params) => api.get("/attendance/history", { params }),
+  getAuditLogs: (params) => api.get("/attendance/audit-logs", { params }),
+  getMy: (params) => api.get("/attendance/my", { params }),
+  getReport: (params) => api.get("/attendance/reports", { params }),
+  exportReport: (params) =>
+    downloadFile("/attendance/reports/export", {
+      params,
+      fallbackName: `sapms-attendance-${params?.reportType || "daily"}.${params?.format || "pdf"}`,
+    }),
+  getWhatsAppLink: (params) => api.get("/attendance/whatsapp-link", { params }),
 };
 
 // ── Reports ───────────────────────────────────────────────────────────────
