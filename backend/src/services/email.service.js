@@ -298,6 +298,18 @@ const templates = {
     ctaLabel: "Open SAPMS",
     ctaUrl: link,
   }),
+
+  attendanceAlert: ({ name, subjectName, dateLabel, statusLabel, alertReason, link }) => ({
+    subject: `Attendance Update: ${subjectName || "SAPMS"}`,
+    heading: "Attendance Notification",
+    body: `<p>Hi ${escapeHtml(name)},</p>
+           <p><strong>Context:</strong> ${escapeHtml(subjectName || "Academic Session")}</p>
+           ${dateLabel ? `<p><strong>Date / Time (IST):</strong> ${escapeHtml(dateLabel)}</p>` : ""}
+           ${statusLabel ? `<p><strong>Status:</strong> ${escapeHtml(statusLabel)}</p>` : ""}
+           ${alertReason ? `<p>${escapeHtml(alertReason)}</p>` : ""}`,
+    ctaLabel: "View My Attendance",
+    ctaUrl: link,
+  }),
 };
 
 /** Send one of the named templates above. */

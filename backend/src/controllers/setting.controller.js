@@ -6,7 +6,13 @@ const { logActivity } = require("../services/activityLog.service");
 // Default system configurations
 const DEFAULT_SETTINGS = {
   ATTENDANCE_ENABLED: "false",
+  DAILY_ATTENDANCE_ENABLED: "false",
+  PROJECT_ATTENDANCE_ENABLED: "false",
   MIN_ATTENDANCE_FOR_IDEA: "0",
+  ATTENDANCE_LEAVE_POLICY: "EXCLUDE",
+  ATTENDANCE_NOTIFY_ABSENT: "false",
+  ATTENDANCE_NOTIFY_LOW: "false",
+  ATTENDANCE_NOTIFY_PROJECT: "false",
   ALLOW_STUDENT_TEAM_CREATION: "true",
   NOTIFY_ON_IDEA_SUBMISSION: "true",
   EMAIL_NOTIFICATIONS_ENABLED: "true",

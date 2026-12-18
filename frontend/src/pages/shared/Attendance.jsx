@@ -1,7 +1,4 @@
-import { useEffect, useState } from "react";
-import { useAuth } from "../../context/AuthContext.jsx";
-import { subjectApi, attendanceApi, settingApi } from "../../services/index.js";
-import PageHeader from "../../components/ui/PageHeader.jsx";
+import { useEffect, useMemo, useState } from "react";
 import toast from "react-hot-toast";
 import {
   UserCheck,
@@ -9,466 +6,992 @@ import {
   BookOpen,
   CheckCircle2,
   XCircle,
+  Clock,
+  MinusCircle,
   Save,
   BarChart2,
-  Users,
   ShieldAlert,
   Search,
+  History,
+  FileSpreadsheet,
+  FileText,
+  FolderKanban,
+  MessageCircle,
+  Loader2,
+  AlertTriangle,
 } from "lucide-react";
+import { useAuth } from "../../context/AuthContext.jsx";
+import {
+  academicApi,
+  subjectApi,
+  projectApi,
+  attendanceApi,
+  settingApi,
+} from "../../services/index.js";
+import { apiErrorMessage } from "../../utils/format.js";
+import { ATTENDANCE_STATUS_META, ATTENDANCE_TYPE_LABELS } from "../../utils/constants.js";
+import {
+  PageHeader,
+  Tabs,
+  StatusBadge,
+  ConfirmationDialog,
+  EmptyState,
+} from "../../components/ui/index.js";
+
+function istTodayYmd() {
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).format(new Date());
+}
+
+const STATUS_BUTTONS = [
+  { key: "PRESENT", label: "Present", icon: CheckCircle2, color: "#22c55e", bg: "rgba(34,197,94,0.16)" },
+  { key: "ABSENT", label: "Absent", icon: XCircle, color: "#ef4444", bg: "rgba(239,68,68,0.16)" },
+  { key: "LEAVE", label: "Leave", icon: Clock, color: "#f59e0b", bg: "rgba(245,158,11,0.16)" },
+  { key: "NOT_MARKED", label: "Not Marked", icon: MinusCircle, color: "#94a3b8", bg: "rgba(148,163,184,0.16)" },
+];
+
+const PROJECT_TYPE_OPTIONS = [
+  { value: "REVIEW_1", label: "Review 1" },
+  { value: "REVIEW_2", label: "Review 2" },
+  { value: "FINAL_REVIEW", label: "Final Review" },
+  { value: "MENTOR_MEETING", label: "Mentor Meeting" },
+  { value: "FACULTY_MEETING", label: "Faculty Meeting" },
+];
+
+const REPORT_TYPES = [
+  { value: "daily", label: "Daily Attendance Report" },
+  { value: "monthly", label: "Monthly Attendance Report" },
+  { value: "subject", label: "Subject-Wise Report" },
+  { value: "student", label: "Individual Student Report" },
+  { value: "project", label: "Project-Wise Report" },
+  { value: "review", label: "Review-Wise Report" },
+  { value: "meeting", label: "Meeting Attendance Report" },
+];
 
 export default function Attendance() {
   const { user } = useAuth();
-  const isAdminOrFaculty = user?.role === "ADMIN" || user?.role === "FACULTY";
+  const isAdmin = user?.role === "ADMIN";
+  const isFaculty = user?.role === "FACULTY";
+  const isMentor = user?.role === "MENTOR";
+  const canDaily = isAdmin || isFaculty;
 
-  const [subjects, setSubjects] = useState([]);
-  const [selectedSubjectId, setSelectedSubjectId] = useState("");
-  const [selectedDate, setSelectedDate] = useState(() => new Date().toISOString().split("T")[0]);
-  const [activeTab, setActiveTab] = useState("mark"); // "mark" | "summary"
+  const [activeTab, setActiveTab] = useState(canDaily ? "daily" : "project");
   const [settings, setSettings] = useState({});
+  const [years, setYears] = useState([]);
+  const [semesters, setSemesters] = useState([]);
+  const [subjects, setSubjects] = useState([]);
+  const [projects, setProjects] = useState([]);
+  const [initLoading, setInitLoading] = useState(true);
 
-  const [loading, setLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [students, setStudents] = useState([]);
-  const [attendanceMap, setAttendanceMap] = useState({}); // { [studentId]: { isPresent: boolean, remarks: string } }
-  const [summaryList, setSummaryList] = useState([]);
-  const [searchQuery, setSearchQuery] = useState("");
-
-  // Load institutional settings & subjects
   useEffect(() => {
     async function init() {
+      setInitLoading(true);
       try {
-        const [subRes, setRes] = await Promise.all([
-          subjectApi.list({ limit: 100 }),
+        const [yrRes, semRes, subRes, projRes, setRes] = await Promise.all([
+          academicApi.getYears().catch(() => ({ data: [] })),
+          academicApi.getSemesters().catch(() => ({ data: [] })),
+          subjectApi.list({ limit: 200 }).catch(() => ({ data: [] })),
+          projectApi.list({ limit: 200 }).catch(() => ({ data: { projects: [] } })),
           settingApi.get().catch(() => ({ data: {} })),
         ]);
-        const subList = subRes.data?.subjects || subRes.data || [];
-        setSubjects(subList);
-        setSettings(setRes.data || {});
 
-        if (subList.length > 0 && !selectedSubjectId) {
-          setSelectedSubjectId(subList[0].id);
-        }
+        const yrList = yrRes.data || [];
+        const semList = semRes.data || [];
+        const allSubs = subRes.data?.subjects || subRes.data || [];
+        const visibleSubs = isFaculty
+          ? allSubs.filter((s) => s.faculty?.some((f) => f.faculty?.userId === user?.id))
+          : allSubs;
+        const projList = projRes.data?.projects || projRes.data || [];
+
+        setYears(yrList);
+        setSemesters(semList);
+        setSubjects(visibleSubs);
+        setProjects(projList);
+        setSettings(setRes.data || {});
       } catch (err) {
-        toast.error("Failed to load initial attendance data.");
+        toast.error(apiErrorMessage(err));
+      } finally {
+        setInitLoading(false);
       }
     }
     init();
-  }, []);
+  }, [isFaculty, user?.id]);
 
-  // When subject or date changes, load attendance data
+  const attendanceEnabled = settings.ATTENDANCE_ENABLED === "true";
+  const minPercentage = Number(settings.MIN_ATTENDANCE_FOR_IDEA || "0");
+
+  const tabs = [
+    ...(canDaily ? [{ key: "daily", label: "Daily Attendance", icon: UserCheck }] : []),
+    { key: "project", label: "Project Attendance", icon: FolderKanban },
+    { key: "history", label: "Attendance History", icon: History },
+    { key: "reports", label: "Reports & Analytics", icon: BarChart2 },
+  ];
+
+  return (
+    <div style={{ maxWidth: 1280, margin: "0 auto", paddingBottom: 60 }}>
+      <PageHeader
+        icon={UserCheck}
+        title="Attendance Management"
+        subtitle="Manage daily subject roll-calls, review/meeting sessions, audit history, and exportable reports (IST)."
+      />
+
+      {/* Institutional Policy Banner */}
+      <div
+        className="glass-card"
+        style={{
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          flexWrap: "wrap",
+          gap: 12,
+          padding: "12px 16px",
+          marginBottom: 18,
+          borderColor: attendanceEnabled ? "rgba(59,130,246,0.3)" : "rgba(148,163,184,0.2)",
+          background: attendanceEnabled ? "rgba(59,130,246,0.08)" : "rgba(15,23,42,0.5)",
+        }}
+      >
+        <div className="flex items-center gap-3">
+          <ShieldAlert size={19} color={attendanceEnabled ? "var(--blue-400)" : "var(--slate-400)"} />
+          <div style={{ fontSize: "0.85rem" }}>
+            <strong style={{ color: "var(--white)" }}>
+              Policy: {attendanceEnabled ? "ENABLED" : "OPTIONAL / DISABLED (Default)"}
+            </strong>
+            <span style={{ color: "var(--slate-400)", marginLeft: 10 }}>
+              {attendanceEnabled && minPercentage > 0
+                ? `Idea submission eligibility requires ${minPercentage}% minimum daily attendance (Leave policy: ${settings.ATTENDANCE_LEAVE_POLICY || "EXCLUDE"}).`
+                : "Attendance is tracked without blocking project idea submissions."}
+            </span>
+          </div>
+        </div>
+        <span className="badge badge-gray">Time Zone: Asia/Kolkata</span>
+      </div>
+
+      <Tabs active={activeTab} onChange={setActiveTab} tabs={tabs} />
+
+      {initLoading ? (
+        <div className="glass-card" style={{ padding: 48, textAlign: "center" }}>
+          <Loader2 size={24} className="spin" />
+        </div>
+      ) : activeTab === "daily" && canDaily ? (
+        <DailyAttendanceTab
+          years={years}
+          semesters={semesters}
+          subjects={subjects}
+          minPercentage={minPercentage}
+        />
+      ) : activeTab === "project" ? (
+        <ProjectAttendanceTab projects={projects} user={user} />
+      ) : activeTab === "history" ? (
+        <AttendanceHistoryTab
+          years={years}
+          semesters={semesters}
+          subjects={subjects}
+          projects={projects}
+          isMentor={isMentor}
+        />
+      ) : (
+        <AttendanceReportsTab
+          years={years}
+          semesters={semesters}
+          subjects={subjects}
+          projects={projects}
+          isMentor={isMentor}
+        />
+      )}
+    </div>
+  );
+}
+
+/* ── TAB 1: DAILY ATTENDANCE ──────────────────────────────────────────────── */
+
+function DailyAttendanceTab({ years, semesters, subjects }) {
+  const [selectedYearId, setSelectedYearId] = useState("");
+  const [selectedSemesterId, setSelectedSemesterId] = useState("");
+  const [selectedSubjectId, setSelectedSubjectId] = useState("");
+  const [selectedDate, setSelectedDate] = useState(istTodayYmd);
+  const [searchQuery, setSearchQuery] = useState("");
+
+  const [loading, setLoading] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [sheet, setSheet] = useState(null);
+  const [attendanceMap, setAttendanceMap] = useState({});
+  const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
+
+  const filteredSemesters = useMemo(
+    () => semesters.filter((s) => !selectedYearId || s.academicYearId === selectedYearId),
+    [semesters, selectedYearId]
+  );
+
+  const filteredSubjects = useMemo(
+    () =>
+      subjects.filter((sub) => {
+        if (selectedYearId && sub.academicYearId !== selectedYearId) return false;
+        if (selectedSemesterId && sub.semesterId !== selectedSemesterId) return false;
+        return true;
+      }),
+    [subjects, selectedYearId, selectedSemesterId]
+  );
+
   useEffect(() => {
-    if (!selectedSubjectId) return;
-
-    if (activeTab === "mark") {
-      loadMarkingSheet();
-    } else {
-      loadSummary();
+    if (filteredSubjects.length > 0 && !filteredSubjects.some((s) => s.id === selectedSubjectId)) {
+      setSelectedSubjectId(filteredSubjects[0].id);
+    } else if (filteredSubjects.length === 0) {
+      setSelectedSubjectId("");
     }
-  }, [selectedSubjectId, selectedDate, activeTab]);
+  }, [filteredSubjects, selectedSubjectId]);
 
-  async function loadMarkingSheet() {
+  const loadSheet = async () => {
+    if (!selectedSubjectId || !selectedDate) return;
     setLoading(true);
     try {
-      const [stuRes, attRes] = await Promise.all([
-        attendanceApi.getStudents(selectedSubjectId),
-        attendanceApi.get({ subjectId: selectedSubjectId, date: selectedDate }),
-      ]);
-
-      const stuList = stuRes.data || [];
-      const records = attRes.data || [];
-
-      setStudents(stuList);
-
-      // Build map from existing records or default to present: true
-      const existingMap = {};
-      for (const rec of records) {
-        existingMap[rec.studentId] = {
-          isPresent: rec.isPresent,
-          remarks: rec.remarks || "",
-        };
-      }
-
-      const initialMap = {};
-      for (const s of stuList) {
-        if (existingMap[s.id]) {
-          initialMap[s.id] = existingMap[s.id];
-        } else {
-          initialMap[s.id] = { isPresent: true, remarks: "" };
-        }
-      }
-      setAttendanceMap(initialMap);
-    } catch (err) {
-      toast.error("Could not load subject students.");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  async function loadSummary() {
-    setLoading(true);
-    try {
-      const res = await attendanceApi.summary(selectedSubjectId);
-      setSummaryList(res.data || []);
-    } catch (err) {
-      toast.error("Could not load attendance summary.");
-    } finally {
-      setLoading(false);
-    }
-  }
-
-  function toggleAttendance(studentId) {
-    setAttendanceMap((prev) => ({
-      ...prev,
-      [studentId]: {
-        ...prev[studentId],
-        isPresent: !prev[studentId]?.isPresent,
-      },
-    }));
-  }
-
-  function handleRemarksChange(studentId, remarks) {
-    setAttendanceMap((prev) => ({
-      ...prev,
-      [studentId]: {
-        ...prev[studentId],
-        remarks,
-      },
-    }));
-  }
-
-  function markAll(status) {
-    setAttendanceMap((prev) => {
-      const updated = { ...prev };
-      for (const id of Object.keys(updated)) {
-        updated[id] = { ...updated[id], isPresent: status };
-      }
-      return updated;
-    });
-  }
-
-  async function handleSaveAttendance() {
-    if (!selectedSubjectId) {
-      toast.error("Please select a subject.");
-      return;
-    }
-    setSaving(true);
-    try {
-      const records = Object.entries(attendanceMap).map(([studentId, data]) => ({
-        studentId,
-        isPresent: data.isPresent,
-        remarks: data.remarks || null,
-      }));
-
-      await attendanceApi.record({
+      const { data } = await attendanceApi.getDailySheet({
         subjectId: selectedSubjectId,
         date: selectedDate,
-        records,
       });
-
-      toast.success(`Attendance saved for ${records.length} students.`);
+      setSheet(data);
+      const map = {};
+      for (const row of data.students || []) {
+        map[row.studentId] = {
+          status: row.status || "NOT_MARKED",
+          remarks: row.remarks || "",
+          wasSavedStatus: row.saved ? row.status : "NOT_MARKED",
+          wasSavedRemarks: row.saved ? row.remarks || "" : "",
+        };
+      }
+      setAttendanceMap(map);
     } catch (err) {
-      toast.error(err.response?.data?.message || "Failed to save attendance.");
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadSheet();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedSubjectId, selectedDate]);
+
+  const setStudentStatus = (studentId, status) => {
+    setAttendanceMap((prev) => ({
+      ...prev,
+      [studentId]: { ...prev[studentId], status },
+    }));
+  };
+
+  const setStudentRemarks = (studentId, remarks) => {
+    setAttendanceMap((prev) => ({
+      ...prev,
+      [studentId]: { ...prev[studentId], remarks },
+    }));
+  };
+
+  const markAll = (status) => {
+    setAttendanceMap((prev) => {
+      const next = { ...prev };
+      for (const id of Object.keys(next)) {
+        next[id] = { ...next[id], status };
+      }
+      return next;
+    });
+  };
+
+  const overwriteCount = useMemo(() => {
+    return Object.values(attendanceMap).filter(
+      (v) =>
+        v.wasSavedStatus &&
+        v.wasSavedStatus !== "NOT_MARKED" &&
+        (v.wasSavedStatus !== v.status || (v.wasSavedRemarks || "") !== (v.remarks || ""))
+    ).length;
+  }, [attendanceMap]);
+
+  const submitAttendance = async (overwriteConfirmed = false) => {
+    if (!selectedSubjectId) return toast.error("Please select a subject.");
+    const rows = Object.entries(attendanceMap).map(([studentId, val]) => ({
+      studentId,
+      status: val.status,
+      remarks: val.remarks || null,
+    }));
+    if (!rows.length) return toast.error("No students to save.");
+
+    if (overwriteCount > 0 && !overwriteConfirmed) {
+      setConfirmOverwriteOpen(true);
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const { data } = await attendanceApi.recordDaily({
+        subjectId: selectedSubjectId,
+        date: selectedDate,
+        records: rows,
+        overwriteConfirmed,
+      });
+      toast.success(data?.message || `Saved attendance for ${rows.length} students.`);
+      setConfirmOverwriteOpen(false);
+      await loadSheet();
+    } catch (err) {
+      if (err?.response?.status === 409 && err?.response?.data?.requiresOverwriteConfirmation) {
+        setConfirmOverwriteOpen(true);
+      } else {
+        toast.error(apiErrorMessage(err));
+      }
     } finally {
       setSaving(false);
     }
-  }
+  };
 
-  const attendanceEnabled = settings.ATTENDANCE_ENABLED === "true";
-  const minPercentage = parseInt(settings.ATTENDANCE_MIN_PERCENTAGE || "75", 10);
+  const shareWhatsApp = async (student, status) => {
+    try {
+      const msg = `Hi ${student.name}, your daily attendance for ${sheet?.subject?.code || "subject"} on ${selectedDate} is marked as ${status}. Please check SAPMS.`;
+      const { data } = await attendanceApi.getWhatsAppLink({ studentId: student.id, message: msg });
+      if (data?.url) window.open(data.url, "_blank", "noopener,noreferrer");
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    }
+  };
 
-  const filteredStudents = students.filter(
-    (s) =>
-      s.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
-      s.enrollmentNumber.toLowerCase().includes(searchQuery.toLowerCase())
+  const students = sheet?.students || [];
+  const filteredRows = students.filter(
+    (row) =>
+      !searchQuery.trim() ||
+      row.student.name.toLowerCase().includes(searchQuery.toLowerCase()) ||
+      row.student.enrollmentNumber.toLowerCase().includes(searchQuery.toLowerCase())
   );
 
-  const totalStudents = students.length;
-  const presentCount = Object.values(attendanceMap).filter((a) => a.isPresent).length;
-  const absentCount = totalStudents - presentCount;
-  const dailyRate = totalStudents > 0 ? Math.round((presentCount / totalStudents) * 100) : 0;
+  const counts = useMemo(() => {
+    const c = { PRESENT: 0, ABSENT: 0, LEAVE: 0, NOT_MARKED: 0 };
+    for (const v of Object.values(attendanceMap)) {
+      c[v.status || "NOT_MARKED"] = (c[v.status || "NOT_MARKED"] || 0) + 1;
+    }
+    return c;
+  }, [attendanceMap]);
 
   return (
-    <div style={{ maxWidth: 1200, margin: "0 auto", paddingBottom: 60 }}>
-      <PageHeader
-        title="Attendance Management"
-        subtitle="Record daily session attendance and monitor student eligibility."
-      />
-
-      {/* Institutional Status Banner */}
-      <div
-        style={{
-          display: "flex",
-          alignItems: "center",
-          gap: 12,
-          padding: "12px 16px",
-          borderRadius: "10px",
-          background: attendanceEnabled ? "rgba(59, 130, 246, 0.1)" : "rgba(100, 116, 139, 0.1)",
-          border: `1px solid ${attendanceEnabled ? "rgba(59, 130, 246, 0.25)" : "rgba(100, 116, 139, 0.2)"}`,
-          marginBottom: 20,
-        }}
-      >
-        <ShieldAlert size={20} color={attendanceEnabled ? "var(--primary)" : "var(--slate-400)"} />
-        <div style={{ fontSize: "0.875rem" }}>
-          <span style={{ fontWeight: 600, color: "#fff" }}>
-            Institutional Policy Status: {attendanceEnabled ? "ENABLED" : "OPTIONAL / DISABLED (Default)"}
-          </span>
-          <span style={{ color: "var(--slate-400)", marginLeft: 8 }}>
-            {attendanceEnabled
-              ? `Idea submission requirement is enforced at ${minPercentage}% minimum attendance.`
-              : "Attendance is not currently required for idea submissions. Configure anytime in Settings and this is optional."}
-          </span>
-        </div>
-      </div>
-
-      {/* Controls Bar: Subject Selector, Date, & Tabs */}
-      <div
-        style={{
-          background: "var(--navy-900)",
-          border: "1px solid var(--navy-700)",
-          borderRadius: 12,
-          padding: "16px 20px",
-          display: "flex",
-          flexWrap: "wrap",
-          alignItems: "center",
-          justifyContent: "space-between",
-          gap: 16,
-          marginBottom: 24,
-        }}
-      >
-        <div style={{ display: "flex", flexWrap: "wrap", alignItems: "center", gap: 16 }}>
-          {/* Subject Dropdown */}
-          <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-            <BookOpen size={18} color="var(--slate-400)" />
+    <div>
+      {/* Filters */}
+      <div className="glass-card" style={{ padding: 16, marginBottom: 18 }}>
+        <div className="form-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(190px, 1fr))", gap: 12 }}>
+          <div className="form-group">
+            <label className="form-label">Academic Year</label>
             <select
-              value={selectedSubjectId}
-              onChange={(e) => setSelectedSubjectId(e.target.value)}
               className="form-input"
-              style={{ minWidth: 240, background: "var(--navy-800)", color: "#fff" }}
+              value={selectedYearId}
+              onChange={(e) => {
+                setSelectedYearId(e.target.value);
+                setSelectedSemesterId("");
+              }}
             >
-              {subjects.map((sub) => (
-                <option key={sub.id} value={sub.id}>
-                  {sub.code} - {sub.name}
+              <option value="">All Academic Years</option>
+              {years.map((y) => (
+                <option key={y.id} value={y.id}>
+                  {y.label}
                 </option>
               ))}
             </select>
           </div>
 
-          {/* Date Picker (Marking Tab Only) */}
-          {activeTab === "mark" && (
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <Calendar size={18} color="var(--slate-400)" />
+          <div className="form-group">
+            <label className="form-label">Semester</label>
+            <select
+              className="form-input"
+              value={selectedSemesterId}
+              onChange={(e) => setSelectedSemesterId(e.target.value)}
+            >
+              <option value="">All Semesters</option>
+              {filteredSemesters.map((sem) => (
+                <option key={sem.id} value={sem.id}>
+                  Semester {sem.number}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="form-group">
+            <label className="form-label">Subject</label>
+            <select
+              className="form-input"
+              value={selectedSubjectId}
+              onChange={(e) => setSelectedSubjectId(e.target.value)}
+            >
+              {filteredSubjects.length === 0 ? (
+                <option value="">No assigned subjects</option>
+              ) : (
+                filteredSubjects.map((sub) => (
+                  <option key={sub.id} value={sub.id}>
+                    {sub.code} - {sub.name}
+                  </option>
+                ))
+              )}
+            </select>
+          </div>
+
+          <div className="form-group">
+            <label className="form-label">Date (IST)</label>
+            <div className="flex items-center gap-2">
+              <Calendar size={16} color="var(--slate-400)" />
               <input
                 type="date"
+                className="form-input"
                 value={selectedDate}
                 onChange={(e) => setSelectedDate(e.target.value)}
-                className="form-input"
-                style={{ background: "var(--navy-800)", color: "#fff" }}
               />
             </div>
-          )}
+          </div>
+        </div>
+      </div>
+
+      {/* Warning banner if saved records exist */}
+      {sheet?.hasSavedRecords && (
+        <div
+          className="glass-card"
+          style={{
+            padding: "10px 14px",
+            marginBottom: 16,
+            borderColor: "rgba(245,158,11,0.3)",
+            background: "rgba(245,158,11,0.08)",
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
+            fontSize: "0.8125rem",
+          }}
+        >
+          <AlertTriangle size={16} color="#f59e0b" />
+          <span>
+            Previously saved records exist for <strong>{selectedDate}</strong> ({sheet.savedCount} marked). Changing saved statuses will prompt overwrite confirmation and write an audit log.
+          </span>
+        </div>
+      )}
+
+      {/* KPI Cards */}
+      <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 12, marginBottom: 16 }}>
+        <StatBox label="Total Students" value={students.length} color="var(--white)" />
+        <StatBox label="Present" value={counts.PRESENT} color="#22c55e" />
+        <StatBox label="Absent" value={counts.ABSENT} color="#ef4444" />
+        <StatBox label="Approved Leave" value={counts.LEAVE} color="#f59e0b" />
+        <StatBox label="Not Marked" value={counts.NOT_MARKED} color="var(--slate-400)" />
+      </div>
+
+      {/* Toolbar */}
+      <div className="flex items-center justify-between gap-3 mb-4" style={{ flexWrap: "wrap" }}>
+        <div className="flex gap-2" style={{ flexWrap: "wrap" }}>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => markAll("PRESENT")}>
+            <CheckCircle2 size={14} color="#22c55e" /> Mark All Present
+          </button>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={() => markAll("ABSENT")}>
+            <XCircle size={14} color="#ef4444" /> Mark All Absent
+          </button>
         </div>
 
-        {/* View Switcher Tabs */}
-        <div style={{ display: "flex", gap: 8 }}>
+        <div className="flex items-center gap-3" style={{ flexWrap: "wrap" }}>
+          <div style={{ position: "relative" }}>
+            <Search size={15} color="var(--slate-400)" style={{ position: "absolute", left: 10, top: 10 }} />
+            <input
+              type="text"
+              placeholder="Search name or enrollment..."
+              className="form-input"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              style={{ paddingLeft: 32, width: 230, fontSize: "0.85rem" }}
+            />
+          </div>
+
           <button
             type="button"
-            onClick={() => setActiveTab("mark")}
-            className={`btn ${activeTab === "mark" ? "btn-primary" : "btn-secondary"}`}
-            style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "0.875rem" }}
+            className="btn btn-primary"
+            disabled={saving || loading || students.length === 0}
+            onClick={() => submitAttendance(false)}
           >
-            <UserCheck size={16} /> Mark Roll-Call
-          </button>
-          <button
-            type="button"
-            onClick={() => setActiveTab("summary")}
-            className={`btn ${activeTab === "summary" ? "btn-primary" : "btn-secondary"}`}
-            style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "0.875rem" }}
-          >
-            <BarChart2 size={16} /> Attendance Summary
+            <Save size={15} />
+            {saving ? "Saving..." : sheet?.hasSavedRecords ? "Update Attendance" : "Save Attendance"}
           </button>
         </div>
       </div>
 
-      {activeTab === "mark" ? (
-        <div>
-          {/* Day Stats Ribbon & Action Controls */}
-          <div
-            style={{
-              display: "grid",
-              gridTemplateColumns: "repeat(auto-fit, minmax(200px, 1fr))",
-              gap: 16,
-              marginBottom: 20,
-            }}
-          >
-            <div className="card" style={{ padding: "14px 18px", background: "var(--navy-900)" }}>
-              <div style={{ fontSize: "0.75rem", color: "var(--slate-400)", textTransform: "uppercase" }}>
-                Total Students
-              </div>
-              <div style={{ fontSize: "1.5rem", fontWeight: 700, color: "#fff", marginTop: 4 }}>
-                {totalStudents}
-              </div>
-            </div>
-            <div className="card" style={{ padding: "14px 18px", background: "var(--navy-900)" }}>
-              <div style={{ fontSize: "0.75rem", color: "var(--slate-400)", textTransform: "uppercase" }}>
-                Present
-              </div>
-              <div style={{ fontSize: "1.5rem", fontWeight: 700, color: "#22c55e", marginTop: 4 }}>
-                {presentCount}
-              </div>
-            </div>
-            <div className="card" style={{ padding: "14px 18px", background: "var(--navy-900)" }}>
-              <div style={{ fontSize: "0.75rem", color: "var(--slate-400)", textTransform: "uppercase" }}>
-                Absent
-              </div>
-              <div style={{ fontSize: "1.5rem", fontWeight: 700, color: "#ef4444", marginTop: 4 }}>
-                {absentCount}
-              </div>
-            </div>
-            <div className="card" style={{ padding: "14px 18px", background: "var(--navy-900)" }}>
-              <div style={{ fontSize: "0.75rem", color: "var(--slate-400)", textTransform: "uppercase" }}>
-                Day Attendance Rate
-              </div>
-              <div style={{ fontSize: "1.5rem", fontWeight: 700, color: "var(--primary)", marginTop: 4 }}>
-                {dailyRate}%
-              </div>
-            </div>
+      {/* Roll Call Table */}
+      <div className="glass-card" style={{ padding: 0, overflow: "hidden" }}>
+        {loading ? (
+          <div style={{ padding: 48, textAlign: "center" }}>
+            <Loader2 size={22} className="spin" />
+          </div>
+        ) : filteredRows.length === 0 ? (
+          <div style={{ padding: 36 }}>
+            <EmptyState
+              compact
+              icon={BookOpen}
+              title="No students found"
+              message="Select a subject with active students or clear your search filter."
+            />
+          </div>
+        ) : (
+          <div style={{ overflowX: "auto" }}>
+            <table className="table" style={{ width: "100%", margin: 0 }}>
+              <thead>
+                <tr>
+                  <th style={{ width: 140 }}>Enrollment No</th>
+                  <th>Student Name</th>
+                  <th style={{ width: 390 }}>Status (Default: Not Marked)</th>
+                  <th>Remarks</th>
+                  <th style={{ width: 70, textAlign: "right" }}>Share</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredRows.map((row) => {
+                  const val = attendanceMap[row.studentId] || { status: "NOT_MARKED", remarks: "" };
+                  return (
+                    <tr key={row.studentId}>
+                      <td style={{ fontWeight: 600, color: "var(--purple-400)" }}>
+                        {row.student.enrollmentNumber}
+                      </td>
+                      <td>
+                        <div style={{ fontWeight: 600, color: "var(--white)" }}>{row.student.name}</div>
+                        <div style={{ fontSize: "0.72rem", color: "var(--slate-400)" }}>{row.student.email}</div>
+                      </td>
+                      <td>
+                        <div className="flex gap-1" style={{ flexWrap: "wrap" }}>
+                          {STATUS_BUTTONS.map((btn) => {
+                            const Icon = btn.icon;
+                            const active = val.status === btn.key;
+                            return (
+                              <button
+                                key={btn.key}
+                                type="button"
+                                onClick={() => setStudentStatus(row.studentId, btn.key)}
+                                style={{
+                                  display: "inline-flex",
+                                  alignItems: "center",
+                                  gap: 4,
+                                  padding: "5px 9px",
+                                  borderRadius: 16,
+                                  fontSize: "0.74rem",
+                                  fontWeight: 600,
+                                  cursor: "pointer",
+                                  border: active ? `1px solid ${btn.color}` : "1px solid rgba(255,255,255,0.08)",
+                                  background: active ? btn.bg : "transparent",
+                                  color: active ? btn.color : "var(--slate-400)",
+                                }}
+                              >
+                                <Icon size={13} />
+                                {btn.label}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </td>
+                      <td>
+                        <input
+                          type="text"
+                          className="form-input"
+                          placeholder="Reason / note..."
+                          value={val.remarks}
+                          onChange={(e) => setStudentRemarks(row.studentId, e.target.value)}
+                          style={{ height: 32, fontSize: "0.8rem" }}
+                        />
+                      </td>
+                      <td style={{ textAlign: "right" }}>
+                        {row.student.mobile && val.status !== "NOT_MARKED" && (
+                          <button
+                            type="button"
+                            className="btn-icon-sm"
+                            title="Share via WhatsApp (wa.me)"
+                            onClick={() => shareWhatsApp(row.student, val.status)}
+                            style={{ color: "#22c55e" }}
+                          >
+                            <MessageCircle size={15} />
+                          </button>
+                        )}
+                      </td>
+                    </tr>
+                  );
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
+      <ConfirmationDialog
+        open={confirmOverwriteOpen}
+        onClose={() => setConfirmOverwriteOpen(false)}
+        onConfirm={() => submitAttendance(true)}
+        title="Confirm Attendance Update"
+        message={`This action will overwrite ${overwriteCount} previously saved attendance record(s) for ${selectedDate} and log the correction in the audit trail.`}
+        confirmLabel="Confirm & Update"
+        tone="warning"
+      />
+    </div>
+  );
+}
+
+/* ── TAB 2: PROJECT REVIEW & MEETING ATTENDANCE ───────────────────────────── */
+
+function ProjectAttendanceTab({ projects, user }) {
+  const isMentor = user?.role === "MENTOR";
+  const isFaculty = user?.role === "FACULTY";
+
+  const [selectedProjectId, setSelectedProjectId] = useState("");
+  const [selectedType, setSelectedType] = useState(isMentor ? "MENTOR_MEETING" : "ALL");
+  const [selectedDate, setSelectedDate] = useState("");
+  const [events, setEvents] = useState([]);
+  const [selectedEventKey, setSelectedEventKey] = useState(""); // `${scheduledEventId}::${attendanceType}`
+  const [overrideType, setOverrideType] = useState("");
+
+  const [loadingEvents, setLoadingEvents] = useState(false);
+  const [loadingSheet, setLoadingSheet] = useState(false);
+  const [saving, setSaving] = useState(false);
+  const [sheet, setSheet] = useState(null);
+  const [attendanceMap, setAttendanceMap] = useState({});
+  const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
+
+  const loadEvents = async () => {
+    setLoadingEvents(true);
+    try {
+      const params = {
+        ...(selectedProjectId && { projectId: selectedProjectId }),
+        ...(selectedType && selectedType !== "ALL" && { attendanceType: selectedType }),
+        ...(selectedDate && { date: selectedDate }),
+      };
+      const { data } = await attendanceApi.getProjectEvents(params);
+      setEvents(data || []);
+      if (data?.length) {
+        const first = data[0];
+        const nextKey = `${first.scheduledEventId}::${first.attendanceType}`;
+        setSelectedEventKey((prev) =>
+          data.some((e) => `${e.scheduledEventId}::${e.attendanceType}` === prev) ? prev : nextKey
+        );
+      } else {
+        setSelectedEventKey("");
+        setSheet(null);
+      }
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setLoadingEvents(false);
+    }
+  };
+
+  useEffect(() => {
+    loadEvents();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedProjectId, selectedType, selectedDate]);
+
+  const activeEvent = useMemo(
+    () => events.find((e) => `${e.scheduledEventId}::${e.attendanceType}` === selectedEventKey) || null,
+    [events, selectedEventKey]
+  );
+
+  useEffect(() => {
+    if (activeEvent) setOverrideType(activeEvent.attendanceType);
+  }, [activeEvent]);
+
+  const effectiveType = overrideType || activeEvent?.attendanceType || "";
+
+  const loadProjectSheet = async () => {
+    if (!activeEvent || !effectiveType) return;
+    setLoadingSheet(true);
+    try {
+      const { data } = await attendanceApi.getProjectSheet({
+        scheduledEventId: activeEvent.scheduledEventId,
+        attendanceType: effectiveType,
+      });
+      setSheet(data);
+      const map = {};
+      for (const row of data.students || []) {
+        map[row.studentId] = {
+          status: row.status || "NOT_MARKED",
+          remarks: row.remarks || "",
+          wasSavedStatus: row.saved ? row.status : "NOT_MARKED",
+          wasSavedRemarks: row.saved ? row.remarks || "" : "",
+        };
+      }
+      setAttendanceMap(map);
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setLoadingSheet(false);
+    }
+  };
+
+  useEffect(() => {
+    if (activeEvent && effectiveType) loadProjectSheet();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selectedEventKey, effectiveType]);
+
+  const overwriteCount = useMemo(() => {
+    return Object.values(attendanceMap).filter(
+      (v) =>
+        v.wasSavedStatus &&
+        v.wasSavedStatus !== "NOT_MARKED" &&
+        (v.wasSavedStatus !== v.status || (v.wasSavedRemarks || "") !== (v.remarks || ""))
+    ).length;
+  }, [attendanceMap]);
+
+  const saveProjectAttendance = async (overwriteConfirmed = false) => {
+    if (!activeEvent || !effectiveType) return;
+    const records = Object.entries(attendanceMap).map(([studentId, val]) => ({
+      studentId,
+      status: val.status,
+      remarks: val.remarks || null,
+    }));
+    if (!records.length) return toast.error("No project team members found.");
+
+    if (overwriteCount > 0 && !overwriteConfirmed) {
+      setConfirmOverwriteOpen(true);
+      return;
+    }
+
+    setSaving(true);
+    try {
+      const { data } = await attendanceApi.recordProject({
+        scheduledEventId: activeEvent.scheduledEventId,
+        attendanceType: effectiveType,
+        records,
+        overwriteConfirmed,
+      });
+      toast.success(data?.message || "Project session attendance recorded.");
+      setConfirmOverwriteOpen(false);
+      await Promise.all([loadProjectSheet(), loadEvents()]);
+    } catch (err) {
+      if (err?.response?.status === 409 && err?.response?.data?.requiresOverwriteConfirmation) {
+        setConfirmOverwriteOpen(true);
+      } else {
+        toast.error(apiErrorMessage(err));
+      }
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const allowedFilterTypes = isMentor
+    ? [{ value: "MENTOR_MEETING", label: "Mentor Meetings" }]
+    : isFaculty
+      ? [
+          { value: "ALL", label: "All Authorized Reviews & Meetings" },
+          { value: "REVIEW_1", label: "Review 1" },
+          { value: "REVIEW_2", label: "Review 2" },
+          { value: "FINAL_REVIEW", label: "Final Review" },
+          { value: "FACULTY_MEETING", label: "Faculty Meeting" },
+        ]
+      : [{ value: "ALL", label: "All Reviews & Meetings" }, ...PROJECT_TYPE_OPTIONS];
+
+  return (
+    <div>
+      {/* Filters for existing scheduled Presentations & Meetings */}
+      <div className="glass-card" style={{ padding: 16, marginBottom: 18 }}>
+        <div className="form-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 12 }}>
+          <div className="form-group">
+            <label className="form-label">Project</label>
+            <select
+              className="form-input"
+              value={selectedProjectId}
+              onChange={(e) => setSelectedProjectId(e.target.value)}
+            >
+              <option value="">All Accessible Projects</option>
+              {projects.map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.title}
+                </option>
+              ))}
+            </select>
           </div>
 
-          {/* Quick Actions & Search */}
-          <div
-            style={{
-              display: "flex",
-              justifyContent: "space-between",
-              alignItems: "center",
-              flexWrap: "wrap",
-              gap: 12,
-              marginBottom: 16,
-            }}
-          >
-            <div style={{ display: "flex", gap: 10 }}>
-              <button
-                type="button"
-                onClick={() => markAll(true)}
-                className="btn btn-secondary"
-                style={{ fontSize: "0.8125rem", display: "flex", alignItems: "center", gap: 6 }}
-              >
-                <CheckCircle2 size={15} color="#22c55e" /> Mark All Present
-              </button>
-              <button
-                type="button"
-                onClick={() => markAll(false)}
-                className="btn btn-secondary"
-                style={{ fontSize: "0.8125rem", display: "flex", alignItems: "center", gap: 6 }}
-              >
-                <XCircle size={15} color="#ef4444" /> Mark All Absent
-              </button>
-            </div>
+          <div className="form-group">
+            <label className="form-label">Session Type</label>
+            <select
+              className="form-input"
+              value={selectedType}
+              onChange={(e) => setSelectedType(e.target.value)}
+            >
+              {allowedFilterTypes.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
 
-            <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
-              <div style={{ position: "relative" }}>
-                <Search
-                  size={16}
-                  color="var(--slate-400)"
-                  style={{ position: "absolute", left: 10, top: 10 }}
-                />
-                <input
-                  type="text"
-                  placeholder="Filter student..."
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  className="form-input"
-                  style={{ paddingLeft: 32, width: 220, fontSize: "0.875rem" }}
-                />
+          <div className="form-group">
+            <label className="form-label">Filter by Date (Optional)</label>
+            <input
+              type="date"
+              className="form-input"
+              value={selectedDate}
+              onChange={(e) => setSelectedDate(e.target.value)}
+            />
+          </div>
+
+          <div className="form-group">
+            <label className="form-label">Scheduled Review / Meeting Session</label>
+            <select
+              className="form-input"
+              value={selectedEventKey}
+              onChange={(e) => setSelectedEventKey(e.target.value)}
+            >
+              {events.length === 0 ? (
+                <option value="">No scheduled sessions found</option>
+              ) : (
+                events.map((ev) => (
+                  <option
+                    key={`${ev.scheduledEventId}::${ev.attendanceType}`}
+                    value={`${ev.scheduledEventId}::${ev.attendanceType}`}
+                  >
+                    [{ATTENDANCE_TYPE_LABELS[ev.attendanceType] || ev.attendanceType}] {ev.projectTitle} — {ev.title} ({ev.sessionLabel})
+                  </option>
+                ))
+              )}
+            </select>
+          </div>
+        </div>
+      </div>
+
+      {loadingEvents ? (
+        <div className="glass-card" style={{ padding: 48, textAlign: "center" }}>
+          <Loader2 size={22} className="spin" />
+        </div>
+      ) : !activeEvent ? (
+        <div className="glass-card" style={{ padding: 36 }}>
+          <EmptyState
+            compact
+            icon={FolderKanban}
+            title="No scheduled sessions available"
+            message="Schedule a Presentation / Review or Mentor / Faculty Meeting first; sessions appear here automatically without duplicating schedules."
+          />
+        </div>
+      ) : (
+        <>
+          <div className="glass-card" style={{ padding: 16, marginBottom: 16 }}>
+            <div className="flex items-center justify-between gap-3" style={{ flexWrap: "wrap" }}>
+              <div>
+                <div style={{ fontSize: "0.75rem", color: "var(--purple-400)", fontWeight: 700 }}>
+                  {sheet?.project?.title || activeEvent.projectTitle} · {activeEvent.subjectLabel}
+                </div>
+                <h3 style={{ fontSize: "1.05rem", fontWeight: 700, marginTop: 2 }}>{activeEvent.title}</h3>
+                <div style={{ fontSize: "0.8rem", color: "var(--slate-400)", marginTop: 4 }}>
+                  Session Time: {activeEvent.sessionLabel} ({activeEvent.timeZone}) · Venue: {activeEvent.venue} · Completed sessions still require explicit attendance marking.
+                </div>
               </div>
 
-              {isAdminOrFaculty && (
+              <div className="flex items-center gap-3" style={{ flexWrap: "wrap" }}>
+                {activeEvent.allowedTypes?.length > 1 && (
+                  <select
+                    className="form-input"
+                    value={effectiveType}
+                    onChange={(e) => setOverrideType(e.target.value)}
+                    style={{ width: 170 }}
+                  >
+                    {activeEvent.allowedTypes.map((t) => (
+                      <option key={t} value={t}>
+                        {ATTENDANCE_TYPE_LABELS[t] || t}
+                      </option>
+                    ))}
+                  </select>
+                )}
+
                 <button
                   type="button"
-                  onClick={handleSaveAttendance}
-                  disabled={saving || loading || students.length === 0}
                   className="btn btn-primary"
-                  style={{ display: "flex", alignItems: "center", gap: 8 }}
+                  disabled={saving || loadingSheet || !(sheet?.students?.length)}
+                  onClick={() => saveProjectAttendance(false)}
                 >
-                  <Save size={16} />
-                  {saving ? "Saving..." : "Save Attendance"}
+                  <Save size={15} />
+                  {saving ? "Saving..." : sheet?.hasSavedRecords ? "Update Session Attendance" : "Save Session Attendance"}
                 </button>
-              )}
+              </div>
             </div>
           </div>
 
-          {/* Roll Call Table */}
-          <div className="card" style={{ padding: 0, overflow: "hidden", background: "var(--navy-900)" }}>
-            {loading ? (
-              <div style={{ padding: 40, textAlign: "center", color: "var(--slate-400)" }}>
-                Loading students for this subject...
+          <div className="glass-card" style={{ padding: 0, overflow: "hidden" }}>
+            {loadingSheet ? (
+              <div style={{ padding: 48, textAlign: "center" }}>
+                <Loader2 size={22} className="spin" />
               </div>
-            ) : filteredStudents.length === 0 ? (
-              <div style={{ padding: 40, textAlign: "center", color: "var(--slate-400)" }}>
-                No active students found for this subject semester.
+            ) : !(sheet?.students?.length) ? (
+              <div style={{ padding: 36 }}>
+                <EmptyState
+                  compact
+                  icon={FolderKanban}
+                  title="No students in project team"
+                  message="Only team members enrolled in the selected project appear here."
+                />
               </div>
             ) : (
               <div style={{ overflowX: "auto" }}>
                 <table className="table" style={{ width: "100%", margin: 0 }}>
                   <thead>
                     <tr>
-                      <th style={{ width: 140 }}>Roll / Enroll No</th>
-                      <th>Student Name</th>
-                      <th style={{ width: 160, textAlign: "center" }}>Status</th>
-                      <th>Remarks (Optional)</th>
+                      <th style={{ width: 140 }}>Enrollment No</th>
+                      <th>Team Member</th>
+                      <th style={{ width: 390 }}>Session Status</th>
+                      <th>Remarks</th>
                     </tr>
                   </thead>
                   <tbody>
-                    {filteredStudents.map((s) => {
-                      const att = attendanceMap[s.id] || { isPresent: true, remarks: "" };
+                    {sheet.students.map((m) => {
+                      const val = attendanceMap[m.studentId] || { status: "NOT_MARKED", remarks: "" };
                       return (
-                        <tr key={s.id}>
-                          <td style={{ fontWeight: 600, color: "var(--slate-300)" }}>
-                            {s.enrollmentNumber}
+                        <tr key={m.studentId}>
+                          <td style={{ fontWeight: 600, color: "var(--purple-400)" }}>
+                            {m.student.enrollmentNumber}
                           </td>
-                          <td style={{ fontWeight: 500, color: "#fff" }}>
-                            {s.name}
-                            <div style={{ fontSize: "0.75rem", color: "var(--slate-400)" }}>{s.email}</div>
+                          <td>
+                            <div style={{ fontWeight: 600, color: "var(--white)" }}>
+                              {m.student.name}{" "}
+                              {m.isLead && <span className="badge badge-purple" style={{ marginLeft: 6 }}>Lead</span>}
+                            </div>
+                            <div style={{ fontSize: "0.72rem", color: "var(--slate-400)" }}>{m.student.email}</div>
                           </td>
-                          <td style={{ textAlign: "center" }}>
-                            <button
-                              type="button"
-                              onClick={() => toggleAttendance(s.id)}
-                              style={{
-                                display: "inline-flex",
-                                alignItems: "center",
-                                gap: 6,
-                                padding: "6px 14px",
-                                borderRadius: 20,
-                                fontWeight: 600,
-                                fontSize: "0.8125rem",
-                                cursor: "pointer",
-                                border: "none",
-                                background: att.isPresent
-                                  ? "rgba(34, 197, 94, 0.15)"
-                                  : "rgba(239, 68, 68, 0.15)",
-                                color: att.isPresent ? "#22c55e" : "#ef4444",
-                                transition: "all 0.15s ease",
-                              }}
-                            >
-                              {att.isPresent ? (
-                                <>
-                                  <CheckCircle2 size={15} /> Present
-                                </>
-                              ) : (
-                                <>
-                                  <XCircle size={15} /> Absent
-                                </>
-                              )}
-                            </button>
+                          <td>
+                            <div className="flex gap-1" style={{ flexWrap: "wrap" }}>
+                              {STATUS_BUTTONS.map((btn) => {
+                                const Icon = btn.icon;
+                                const active = val.status === btn.key;
+                                return (
+                                  <button
+                                    key={btn.key}
+                                    type="button"
+                                    onClick={() =>
+                                      setAttendanceMap((prev) => ({
+                                        ...prev,
+                                        [m.studentId]: { ...prev[m.studentId], status: btn.key },
+                                      }))
+                                    }
+                                    style={{
+                                      display: "inline-flex",
+                                      alignItems: "center",
+                                      gap: 4,
+                                      padding: "5px 9px",
+                                      borderRadius: 16,
+                                      fontSize: "0.74rem",
+                                      fontWeight: 600,
+                                      cursor: "pointer",
+                                      border: active ? `1px solid ${btn.color}` : "1px solid rgba(255,255,255,0.08)",
+                                      background: active ? btn.bg : "transparent",
+                                      color: active ? btn.color : "var(--slate-400)",
+                                    }}
+                                  >
+                                    <Icon size={13} />
+                                    {btn.label}
+                                  </button>
+                                );
+                              })}
+                            </div>
                           </td>
                           <td>
                             <input
                               type="text"
-                              placeholder="e.g. Leave, Medical, Excused..."
-                              value={att.remarks || ""}
-                              onChange={(e) => handleRemarksChange(s.id, e.target.value)}
                               className="form-input"
-                              style={{ fontSize: "0.8125rem", height: 32 }}
+                              placeholder="Viva / meeting note..."
+                              value={val.remarks}
+                              onChange={(e) =>
+                                setAttendanceMap((prev) => ({
+                                  ...prev,
+                                  [m.studentId]: { ...prev[m.studentId], remarks: e.target.value },
+                                }))
+                              }
+                              style={{ height: 32, fontSize: "0.8rem" }}
                             />
                           </td>
                         </tr>
@@ -479,97 +1002,502 @@ export default function Attendance() {
               </div>
             )}
           </div>
+        </>
+      )}
+
+      <ConfirmationDialog
+        open={confirmOverwriteOpen}
+        onClose={() => setConfirmOverwriteOpen(false)}
+        onConfirm={() => saveProjectAttendance(true)}
+        title="Confirm Session Attendance Update"
+        message={`This action will update ${overwriteCount} previously saved session attendance record(s) and add an audit entry.`}
+        confirmLabel="Confirm & Update"
+        tone="warning"
+      />
+    </div>
+  );
+}
+
+/* ── TAB 3: ATTENDANCE HISTORY & CORRECTION AUDIT LOGS ────────────────────── */
+
+function AttendanceHistoryTab({ years, semesters, subjects, projects, isMentor }) {
+  const [subView, setSubView] = useState("records"); // "records" | "audit"
+  const [filters, setFilters] = useState({
+    academicYearId: "",
+    semesterId: "",
+    subjectId: "",
+    projectId: "",
+    attendanceType: isMentor ? "MENTOR_MEETING" : "ALL",
+    status: "",
+    startDate: "",
+    endDate: "",
+    search: "",
+  });
+  const [page, setPage] = useState(1);
+  const [records, setRecords] = useState([]);
+  const [total, setTotal] = useState(0);
+  const [auditLogs, setAuditLogs] = useState([]);
+  const [loading, setLoading] = useState(false);
+
+  const loadHistory = async () => {
+    setLoading(true);
+    try {
+      if (subView === "records") {
+        const { data } = await attendanceApi.getHistory({ ...filters, page, limit: 25 });
+        setRecords(data.records || []);
+        setTotal(data.total || 0);
+      } else {
+        const { data } = await attendanceApi.getAuditLogs({
+          ...(filters.subjectId && { subjectId: filters.subjectId }),
+          ...(filters.projectId && { projectId: filters.projectId }),
+        });
+        setAuditLogs(data || []);
+      }
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadHistory();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subView, page, filters]);
+
+  return (
+    <div>
+      <div className="flex items-center justify-between gap-3 mb-4" style={{ flexWrap: "wrap" }}>
+        <div className="flex gap-2">
+          <button
+            type="button"
+            className={`btn btn-sm ${subView === "records" ? "btn-primary" : "btn-secondary"}`}
+            onClick={() => setSubView("records")}
+          >
+            <History size={14} /> Session Records
+          </button>
+          <button
+            type="button"
+            className={`btn btn-sm ${subView === "audit" ? "btn-primary" : "btn-secondary"}`}
+            onClick={() => setSubView("audit")}
+          >
+            <ShieldAlert size={14} /> Correction Audit Trail
+          </button>
         </div>
-      ) : (
-        /* Attendance Summary Tab */
-        <div className="card" style={{ padding: 0, overflow: "hidden", background: "var(--navy-900)" }}>
-          {loading ? (
-            <div style={{ padding: 40, textAlign: "center", color: "var(--slate-400)" }}>
-              Loading cumulative attendance summary...
-            </div>
-          ) : summaryList.length === 0 ? (
-            <div style={{ padding: 40, textAlign: "center", color: "var(--slate-400)" }}>
-              No attendance records recorded yet for this subject.
+      </div>
+
+      <div className="glass-card" style={{ padding: 16, marginBottom: 16 }}>
+        <div className="form-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(170px, 1fr))", gap: 10 }}>
+          {!isMentor && (
+            <>
+              <select
+                className="form-input"
+                value={filters.academicYearId}
+                onChange={(e) => setFilters((f) => ({ ...f, academicYearId: e.target.value }))}
+              >
+                <option value="">All Academic Years</option>
+                {years.map((y) => <option key={y.id} value={y.id}>{y.label}</option>)}
+              </select>
+              <select
+                className="form-input"
+                value={filters.semesterId}
+                onChange={(e) => setFilters((f) => ({ ...f, semesterId: e.target.value }))}
+              >
+                <option value="">All Semesters</option>
+                {semesters.map((s) => <option key={s.id} value={s.id}>Semester {s.number}</option>)}
+              </select>
+              <select
+                className="form-input"
+                value={filters.subjectId}
+                onChange={(e) => setFilters((f) => ({ ...f, subjectId: e.target.value }))}
+              >
+                <option value="">All Subjects</option>
+                {subjects.map((s) => <option key={s.id} value={s.id}>{s.code} - {s.name}</option>)}
+              </select>
+            </>
+          )}
+          <select
+            className="form-input"
+            value={filters.projectId}
+            onChange={(e) => setFilters((f) => ({ ...f, projectId: e.target.value }))}
+          >
+            <option value="">All Projects</option>
+            {projects.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
+          </select>
+          {!isMentor && (
+            <select
+              className="form-input"
+              value={filters.attendanceType}
+              onChange={(e) => setFilters((f) => ({ ...f, attendanceType: e.target.value }))}
+            >
+              <option value="ALL">All Types (Daily &amp; Project)</option>
+              <option value="DAILY">Daily Attendance</option>
+              {PROJECT_TYPE_OPTIONS.map((t) => <option key={t.value} value={t.value}>{t.label}</option>)}
+            </select>
+          )}
+          <select
+            className="form-input"
+            value={filters.status}
+            onChange={(e) => setFilters((f) => ({ ...f, status: e.target.value }))}
+          >
+            <option value="">All Statuses</option>
+            {Object.entries(ATTENDANCE_STATUS_META).map(([k, v]) => (
+              <option key={k} value={k}>{v.label}</option>
+            ))}
+          </select>
+          <input
+            type="date"
+            className="form-input"
+            value={filters.startDate}
+            onChange={(e) => setFilters((f) => ({ ...f, startDate: e.target.value }))}
+            title="Start Date (IST)"
+          />
+          <input
+            type="date"
+            className="form-input"
+            value={filters.endDate}
+            onChange={(e) => setFilters((f) => ({ ...f, endDate: e.target.value }))}
+            title="End Date (IST)"
+          />
+          <input
+            type="text"
+            className="form-input"
+            placeholder="Student name or roll..."
+            value={filters.search}
+            onChange={(e) => setFilters((f) => ({ ...f, search: e.target.value }))}
+          />
+        </div>
+      </div>
+
+      <div className="glass-card" style={{ padding: 0, overflow: "hidden" }}>
+        {loading ? (
+          <div style={{ padding: 48, textAlign: "center" }}>
+            <Loader2 size={22} className="spin" />
+          </div>
+        ) : subView === "records" ? (
+          records.length === 0 ? (
+            <div style={{ padding: 36 }}>
+              <EmptyState compact icon={History} title="No attendance records match filters" message="Try widening the date range or status filter." />
             </div>
           ) : (
             <div style={{ overflowX: "auto" }}>
               <table className="table" style={{ width: "100%", margin: 0 }}>
                 <thead>
                   <tr>
-                    <th>Enrollment No</th>
-                    <th>Student Name</th>
-                    <th style={{ textAlign: "center" }}>Total Sessions</th>
-                    <th style={{ textAlign: "center" }}>Attended</th>
-                    <th>Attendance %</th>
-                    <th style={{ textAlign: "center" }}>Idea Submission Status</th>
+                    <th>Date / Time (IST)</th>
+                    <th>Type</th>
+                    <th>Student</th>
+                    <th>Context</th>
+                    <th>Status</th>
+                    <th>Remarks</th>
+                    <th>Recorded By</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {summaryList.map((item) => {
-                    const pct = item.percentage;
-                    const isEligible = !attendanceEnabled || pct >= minPercentage;
-                    const barColor = pct >= 75 ? "#22c55e" : pct >= 60 ? "#f59e0b" : "#ef4444";
-
+                  {records.map((r) => {
+                    const meta = ATTENDANCE_STATUS_META[r.status] || { label: r.status, tone: "gray" };
                     return (
-                      <tr key={item.student.id}>
-                        <td style={{ fontWeight: 600, color: "var(--slate-300)" }}>
-                          {item.student.enrollmentNumber}
+                      <tr key={`${r.recordKind}-${r.id}`}>
+                        <td style={{ fontSize: "0.8rem", whiteSpace: "nowrap" }}>{r.dateTimeLabel}</td>
+                        <td><span className="badge badge-purple">{r.attendanceTypeLabel}</span></td>
+                        <td>
+                          <div style={{ fontWeight: 600 }}>{r.student?.name}</div>
+                          <div style={{ fontSize: "0.72rem", color: "var(--slate-400)" }}>{r.student?.enrollmentNumber}</div>
                         </td>
-                        <td style={{ fontWeight: 500, color: "#fff" }}>{item.student.name}</td>
-                        <td style={{ textAlign: "center" }}>{item.totalSessions}</td>
-                        <td style={{ textAlign: "center", color: "#22c55e", fontWeight: 600 }}>
-                          {item.presentSessions}
+                        <td style={{ fontSize: "0.8rem" }}>
+                          <div>{r.project ? r.project.title : `${r.subject?.code || ""} - ${r.subject?.name || ""}`}</div>
+                          <div style={{ fontSize: "0.72rem", color: "var(--slate-400)" }}>{r.eventTitle}</div>
                         </td>
-                        <td style={{ minWidth: 160 }}>
-                          <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-                            <div
-                              style={{
-                                flex: 1,
-                                height: 8,
-                                background: "var(--navy-700)",
-                                borderRadius: 4,
-                                overflow: "hidden",
-                              }}
-                            >
-                              <div
-                                style={{
-                                  width: `${Math.min(100, pct)}%`,
-                                  height: "100%",
-                                  background: barColor,
-                                  borderRadius: 4,
-                                }}
-                              />
-                            </div>
-                            <span style={{ fontWeight: 600, fontSize: "0.8125rem", color: barColor }}>
-                              {pct}%
-                            </span>
-                          </div>
-                        </td>
-                        <td style={{ textAlign: "center" }}>
-                          <span
-                            style={{
-                              padding: "4px 10px",
-                              borderRadius: 12,
-                              fontSize: "0.75rem",
-                              fontWeight: 600,
-                              background: isEligible
-                                ? "rgba(34, 197, 94, 0.15)"
-                                : "rgba(239, 68, 68, 0.15)",
-                              color: isEligible ? "#22c55e" : "#ef4444",
-                            }}
-                          >
-                            {isEligible ? "Eligible" : `Below ${minPercentage}% (Blocked)`}
-                          </span>
-                        </td>
+                        <td><StatusBadge tone={meta.tone} label={meta.label} size="sm" /></td>
+                        <td style={{ fontSize: "0.8rem", color: "var(--slate-300)" }}>{r.remarks || "—"}</td>
+                        <td style={{ fontSize: "0.8rem" }}>{r.recordedBy}</td>
                       </tr>
                     );
                   })}
                 </tbody>
               </table>
+              {total > 25 && (
+                <div className="flex items-center justify-between" style={{ padding: "12px 16px", borderTop: "1px solid rgba(255,255,255,0.06)" }}>
+                  <span style={{ fontSize: "0.8rem", color: "var(--slate-400)" }}>Showing page {page} ({total} total)</span>
+                  <div className="flex gap-2">
+                    <button type="button" className="btn btn-secondary btn-sm" disabled={page <= 1} onClick={() => setPage((p) => p - 1)}>Prev</button>
+                    <button type="button" className="btn btn-secondary btn-sm" disabled={page * 25 >= total} onClick={() => setPage((p) => p + 1)}>Next</button>
+                  </div>
+                </div>
+              )}
             </div>
+          )
+        ) : auditLogs.length === 0 ? (
+          <div style={{ padding: 36 }}>
+            <EmptyState compact icon={ShieldAlert} title="No audit logs yet" message="Attendance recordings and corrections appear here with timestamp and diff details." />
+          </div>
+        ) : (
+          <div style={{ overflowX: "auto" }}>
+            <table className="table" style={{ width: "100%", margin: 0 }}>
+              <thead>
+                <tr>
+                  <th>Timestamp (IST)</th>
+                  <th>Action</th>
+                  <th>Actor</th>
+                  <th>Target</th>
+                  <th>Changes Summary</th>
+                </tr>
+              </thead>
+              <tbody>
+                {auditLogs.map((log) => (
+                  <tr key={log.id}>
+                    <td style={{ fontSize: "0.8rem", whiteSpace: "nowrap" }}>{log.createdAtLabel}</td>
+                    <td>
+                      <StatusBadge
+                        tone={log.action.includes("CORRECTED") ? "orange" : "blue"}
+                        label={log.action.replace(/_/g, " ")}
+                        size="sm"
+                      />
+                    </td>
+                    <td style={{ fontSize: "0.82rem" }}>{log.user?.name || "System"} ({log.user?.role})</td>
+                    <td style={{ fontSize: "0.8rem" }}>{log.project?.title || log.metadata?.subjectCode || log.entityId}</td>
+                    <td style={{ fontSize: "0.78rem", color: "var(--slate-300)" }}>
+                      {Array.isArray(log.metadata?.changes) && log.metadata.changes.length > 0
+                        ? log.metadata.changes.map((c, idx) => (
+                            <div key={idx}>
+                              {c.enrollmentNumber || c.studentName}: {c.fromStatus} → <strong>{c.toStatus}</strong>
+                            </div>
+                          ))
+                        : `${log.metadata?.totalRecords ?? 0} entry(s) saved (${log.metadata?.date || ""})`}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+/* ── TAB 4: REPORTS & ANALYTICS ───────────────────────────────────────────── */
+
+function AttendanceReportsTab({ years, semesters, subjects, projects, isMentor }) {
+  const [reportType, setReportType] = useState(isMentor ? "meeting" : "daily");
+  const [filters, setFilters] = useState({
+    academicYearId: "",
+    semesterId: "",
+    subjectId: "",
+    projectId: "",
+    month: "",
+    startDate: "",
+    endDate: "",
+  });
+  const [report, setReport] = useState(null);
+  const [loading, setLoading] = useState(false);
+  const [exporting, setExporting] = useState(false);
+
+  const loadReport = async () => {
+    setLoading(true);
+    try {
+      const { data } = await attendanceApi.getReport({ reportType, ...filters });
+      setReport(data);
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    loadReport();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reportType, filters]);
+
+  const handleExport = async (format) => {
+    setExporting(true);
+    try {
+      await attendanceApi.exportReport({ reportType, format, ...filters });
+      toast.success(`Exported ${format.toUpperCase()} report.`);
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setExporting(false);
+    }
+  };
+
+  const allowedReports = isMentor
+    ? REPORT_TYPES.filter((r) => ["meeting", "project"].includes(r.value))
+    : REPORT_TYPES;
+
+  return (
+    <div>
+      <div className="glass-card" style={{ padding: 16, marginBottom: 18 }}>
+        <div className="form-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(180px, 1fr))", gap: 12 }}>
+          <div className="form-group">
+            <label className="form-label">Report Type</label>
+            <select
+              className="form-input"
+              value={reportType}
+              onChange={(e) => setReportType(e.target.value)}
+            >
+              {allowedReports.map((r) => (
+                <option key={r.value} value={r.value}>{r.label}</option>
+              ))}
+            </select>
+          </div>
+
+          {!isMentor && (
+            <>
+              <div className="form-group">
+                <label className="form-label">Academic Year</label>
+                <select
+                  className="form-input"
+                  value={filters.academicYearId}
+                  onChange={(e) => setFilters((f) => ({ ...f, academicYearId: e.target.value }))}
+                >
+                  <option value="">All Years</option>
+                  {years.map((y) => <option key={y.id} value={y.id}>{y.label}</option>)}
+                </select>
+              </div>
+              <div className="form-group">
+                <label className="form-label">Semester</label>
+                <select
+                  className="form-input"
+                  value={filters.semesterId}
+                  onChange={(e) => setFilters((f) => ({ ...f, semesterId: e.target.value }))}
+                >
+                  <option value="">All Semesters</option>
+                  {semesters.map((s) => <option key={s.id} value={s.id}>Semester {s.number}</option>)}
+                </select>
+              </div>
+              <div className="form-group">
+                <label className="form-label">Subject</label>
+                <select
+                  className="form-input"
+                  value={filters.subjectId}
+                  onChange={(e) => setFilters((f) => ({ ...f, subjectId: e.target.value }))}
+                >
+                  <option value="">All Subjects</option>
+                  {subjects.map((s) => <option key={s.id} value={s.id}>{s.code} - {s.name}</option>)}
+                </select>
+              </div>
+            </>
+          )}
+
+          <div className="form-group">
+            <label className="form-label">Project</label>
+            <select
+              className="form-input"
+              value={filters.projectId}
+              onChange={(e) => setFilters((f) => ({ ...f, projectId: e.target.value }))}
+            >
+              <option value="">All Projects</option>
+              {projects.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
+            </select>
+          </div>
+
+          {reportType === "monthly" ? (
+            <div className="form-group">
+              <label className="form-label">Month</label>
+              <input
+                type="month"
+                className="form-input"
+                value={filters.month}
+                onChange={(e) => setFilters((f) => ({ ...f, month: e.target.value }))}
+              />
+            </div>
+          ) : (
+            <>
+              <div className="form-group">
+                <label className="form-label">From Date (IST)</label>
+                <input
+                  type="date"
+                  className="form-input"
+                  value={filters.startDate}
+                  onChange={(e) => setFilters((f) => ({ ...f, startDate: e.target.value }))}
+                />
+              </div>
+              <div className="form-group">
+                <label className="form-label">To Date (IST)</label>
+                <input
+                  type="date"
+                  className="form-input"
+                  value={filters.endDate}
+                  onChange={(e) => setFilters((f) => ({ ...f, endDate: e.target.value }))}
+                />
+              </div>
+            </>
           )}
         </div>
+
+        <div className="flex items-center justify-end gap-2 mt-4">
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={exporting || loading}
+            onClick={() => handleExport("xlsx")}
+          >
+            <FileSpreadsheet size={15} color="#22c55e" /> Export Excel
+          </button>
+          <button
+            type="button"
+            className="btn btn-primary btn-sm"
+            disabled={exporting || loading}
+            onClick={() => handleExport("pdf")}
+          >
+            <FileText size={15} /> Export PDF
+          </button>
+        </div>
+      </div>
+
+      {report?.summary?.length > 0 && (
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(150px, 1fr))", gap: 12, marginBottom: 16 }}>
+          {report.summary.map((s) => (
+            <StatBox key={s.label} label={s.label} value={s.value} color="var(--white)" />
+          ))}
+        </div>
       )}
+
+      <div className="glass-card" style={{ padding: 0, overflow: "hidden" }}>
+        {loading ? (
+          <div style={{ padding: 48, textAlign: "center" }}>
+            <Loader2 size={22} className="spin" />
+          </div>
+        ) : !(report?.rows?.length) ? (
+          <div style={{ padding: 36 }}>
+            <EmptyState compact icon={BarChart2} title="No Records" message="No attendance records match the selected report filters." />
+          </div>
+        ) : (
+          <div style={{ overflowX: "auto" }}>
+            <table className="table" style={{ width: "100%", margin: 0 }}>
+              <thead>
+                <tr>
+                  {report.columns.map((c) => (
+                    <th key={c.key}>{c.label}</th>
+                  ))}
+                </tr>
+              </thead>
+              <tbody>
+                {report.rows.map((row, idx) => (
+                  <tr key={idx}>
+                    {report.columns.map((c) => (
+                      <td key={c.key} style={{ fontSize: "0.82rem" }}>{row[c.key] ?? "—"}</td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function StatBox({ label, value, color }) {
+  return (
+    <div className="glass-card" style={{ padding: "14px 16px" }}>
+      <div style={{ fontSize: "0.72rem", color: "var(--slate-400)", textTransform: "uppercase", letterSpacing: "0.04em" }}>
+        {label}
+      </div>
+      <div style={{ fontSize: "1.45rem", fontWeight: 700, color, marginTop: 4 }}>{value}</div>
     </div>
   );
 }

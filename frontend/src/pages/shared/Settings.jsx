@@ -539,7 +539,13 @@ function SystemSettings() {
 function InstitutionalRulesCard() {
   const [settings, setSettings] = useState({
     ATTENDANCE_ENABLED: "false",
-    MIN_ATTENDANCE_FOR_IDEA: "75",
+    DAILY_ATTENDANCE_ENABLED: "false",
+    PROJECT_ATTENDANCE_ENABLED: "false",
+    MIN_ATTENDANCE_FOR_IDEA: "0",
+    ATTENDANCE_LEAVE_POLICY: "EXCLUDE",
+    ATTENDANCE_NOTIFY_ABSENT: "false",
+    ATTENDANCE_NOTIFY_LOW: "false",
+    ATTENDANCE_NOTIFY_PROJECT: "false",
     EMAIL_NOTIFICATIONS_ENABLED: "true",
     WHATSAPP_MODE: "manual",
     WHATSAPP_CLOUD_ENABLED: "false",
@@ -629,27 +635,73 @@ function InstitutionalRulesCard() {
         </div>
 
         {isAttendanceEnabled && (
-          <div className="form-group mb-4" style={{ paddingLeft: 24 }}>
-            <label className="form-label" style={{ fontSize: "0.8rem" }}>
-              Minimum Required Attendance for Project Idea Submission (%)
-            </label>
-            <input
-              type="number"
-              className="form-input"
-              min={0}
-              max={100}
-              style={{ width: 140 }}
-              value={settings.MIN_ATTENDANCE_FOR_IDEA || "0"}
-              onChange={(e) =>
-                setSettings((s) => ({
-                  ...s,
-                  MIN_ATTENDANCE_FOR_IDEA: e.target.value,
-                }))
-              }
-            />
-            <p style={{ fontSize: "0.72rem", color: "var(--slate-500)", marginTop: 4 }}>
-              Set to 0 to make attendance recorded without blocking idea submissions.
-            </p>
+          <div style={{ paddingLeft: 24, marginBottom: 16 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10, marginBottom: 14, fontSize: "0.8125rem" }}>
+              {[
+                { key: "DAILY_ATTENDANCE_ENABLED", label: "Daily Subject Attendance Tracking" },
+                { key: "PROJECT_ATTENDANCE_ENABLED", label: "Project Review & Meeting Attendance" },
+                { key: "ATTENDANCE_NOTIFY_ABSENT", label: "Notify Student on Absence" },
+                { key: "ATTENDANCE_NOTIFY_LOW", label: "Low Daily Attendance Warning" },
+                { key: "ATTENDANCE_NOTIFY_PROJECT", label: "Notify on Review / Meeting Attendance" },
+              ].map((item) => (
+                <label key={item.key} className="flex items-center gap-2" style={{ cursor: "pointer" }}>
+                  <input
+                    type="checkbox"
+                    checked={settings[item.key] === "true"}
+                    onChange={(e) =>
+                      setSettings((s) => ({ ...s, [item.key]: e.target.checked ? "true" : "false" }))
+                    }
+                    style={{ width: 15, height: 15, accentColor: "var(--purple-500)" }}
+                  />
+                  {item.label}
+                </label>
+              ))}
+            </div>
+
+            <div className="form-grid">
+              <div className="form-group">
+                <label className="form-label" style={{ fontSize: "0.8rem" }}>
+                  Min Daily Attendance for Idea Submission (%)
+                </label>
+                <input
+                  type="number"
+                  className="form-input"
+                  min={0}
+                  max={100}
+                  style={{ width: 140 }}
+                  value={settings.MIN_ATTENDANCE_FOR_IDEA || "0"}
+                  onChange={(e) =>
+                    setSettings((s) => ({
+                      ...s,
+                      MIN_ATTENDANCE_FOR_IDEA: e.target.value,
+                    }))
+                  }
+                />
+                <p style={{ fontSize: "0.72rem", color: "var(--slate-500)", marginTop: 4 }}>
+                  Applies only to daily attendance when &gt; 0. Set to 0 to keep idea submission unblocked.
+                </p>
+              </div>
+
+              <div className="form-group">
+                <label className="form-label" style={{ fontSize: "0.8rem" }}>
+                  Approved Leave Calculation Policy
+                </label>
+                <select
+                  className="form-input"
+                  value={settings.ATTENDANCE_LEAVE_POLICY || "EXCLUDE"}
+                  onChange={(e) =>
+                    setSettings((s) => ({
+                      ...s,
+                      ATTENDANCE_LEAVE_POLICY: e.target.value,
+                    }))
+                  }
+                >
+                  <option value="EXCLUDE">Exclude Leave from Denominator (Neutral)</option>
+                  <option value="COUNT_AS_PRESENT">Count Leave as Present</option>
+                  <option value="COUNT_AS_ABSENT">Count Leave in Total (Strict)</option>
+                </select>
+              </div>
+            </div>
           </div>
         )}
 

@@ -70,6 +70,7 @@ const navConfigs = {
 
     { section: "Schedule" },
     { label: "Meetings", icon: CalendarClock, to: "/mentor/meetings" },
+    { label: "Attendance", icon: UserCheck, to: "/mentor/attendance" },
     { label: "Chat", icon: MessageSquare, to: "/mentor/chat" },
 
     { section: "Account" },

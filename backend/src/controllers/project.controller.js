@@ -6,6 +6,7 @@ const { recommendMentor, getMentorsForDomain, getAllMentorsWithWorkload } = requ
 const { calculateProgress } = require("../services/progress.service");
 const { scopeProjectWhere, getAccessibleProject } = require("../services/access.service");
 const { SAFE_USER_SELECT, STUDENT_SUMMARY_SELECT } = require("../utils/safeFields");
+const { loadAttendanceSettings, computeAttendanceStats } = require("../utils/attendanceUtils");
 
 const PROJECT_INCLUDE = {
   subject: true,
@@ -275,26 +276,18 @@ async function submitProjectIdea(req, res, next) {
         return res.status(403).json({ message: "You are not a member of this project." });
       }
 
-      // Institutional attendance rule check: only enforced if ATTENDANCE_ENABLED is explicitly enabled
-      const attendanceSetting = await prisma.systemSetting.findUnique({ where: { key: "ATTENDANCE_ENABLED" } });
-      if (attendanceSetting?.value === "true") {
-        const minAttendanceRule = await prisma.systemSetting.findUnique({ where: { key: "MIN_ATTENDANCE_FOR_IDEA" } });
-        const minRequired = Number(minAttendanceRule?.value || 0);
+      // Institutional daily attendance rule check: only enforced if ATTENDANCE_ENABLED & MIN_ATTENDANCE_FOR_IDEA > 0
+      const attCfg = await loadAttendanceSettings(prisma);
+      if (attCfg.ATTENDANCE_ENABLED && attCfg.MIN_ATTENDANCE_FOR_IDEA > 0) {
+        const studentRecords = await prisma.attendanceRecord.findMany({
+          where: { studentId: req.user.id, subjectId: project.subjectId },
+        });
 
-        if (minRequired > 0) {
-          const studentRecords = await prisma.attendanceRecord.findMany({
-            where: { studentId: req.user.id, subjectId: project.subjectId },
+        const stats = computeAttendanceStats(studentRecords, attCfg.ATTENDANCE_LEAVE_POLICY);
+        if (stats.hasRecords && stats.percentage < attCfg.MIN_ATTENDANCE_FOR_IDEA) {
+          return res.status(403).json({
+            message: `Institutional policy requires a minimum of ${attCfg.MIN_ATTENDANCE_FOR_IDEA}% daily attendance to submit project ideas. Your current attendance is ${stats.percentage.toFixed(1)}%.`,
           });
-
-          if (studentRecords.length > 0) {
-            const present = studentRecords.filter((r) => r.isPresent).length;
-            const percentage = (present / studentRecords.length) * 100;
-            if (percentage < minRequired) {
-              return res.status(403).json({
-                message: `Institutional policy requires a minimum of ${minRequired}% attendance to submit project ideas. Your current attendance is ${percentage.toFixed(1)}%.`,
-              });
-            }
-          }
         }
       }
     }
