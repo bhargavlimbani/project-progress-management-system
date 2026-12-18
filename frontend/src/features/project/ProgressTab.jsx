@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import toast from "react-hot-toast";
 import {
   TrendingUp, Plus, Github, ExternalLink, Paperclip, Image as ImageIcon,
-  CheckCircle2, XCircle, MessageSquareWarning, Loader2, Upload, ShieldCheck,
+  CheckCircle2, XCircle, MessageSquareWarning, Loader2, Upload, ShieldCheck, Share2,
 } from "lucide-react";
 import { progressApi } from "../../services/index.js";
 import { apiErrorMessage, formatDateTime, formatBytes } from "../../utils/format.js";
@@ -146,6 +146,7 @@ export default function ProgressTab({ project, refetch, user, derived }) {
               <ProgressEntry
                 key={entry.id}
                 entry={entry}
+                project={project}
                 isStudent={isStudent}
                 canReview={isMentor || isFaculty}
                 isFaculty={isFaculty}
@@ -189,7 +190,7 @@ export default function ProgressTab({ project, refetch, user, derived }) {
 
 /* ────────────────────────────────────────────────────────────────────────── */
 
-function ProgressEntry({ entry, isStudent, canReview, isFaculty, onEdit, onReview }) {
+function ProgressEntry({ entry, project, isStudent, canReview, isFaculty, onEdit, onReview }) {
   const mentorReview = entry.reviews?.find((r) => r.mentorId);
   const facultyReview = entry.reviews?.find((r) => r.facultyId);
 
@@ -332,6 +333,38 @@ function ProgressEntry({ entry, isStudent, canReview, isFaculty, onEdit, onRevie
             {isFaculty ? <ShieldCheck size={13} /> : <CheckCircle2 size={13} />}
             {isFaculty ? "Verify" : "Review"}
             {awaitingMe && " — awaiting you"}
+          </button>
+        )}
+        {canReview && (mentorReview?.feedback || facultyReview?.feedback) && (
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            onClick={() => {
+              const lead = project?.members?.find((m) => m.isLead) || project?.members?.[0];
+              const phone = lead?.student?.mobile;
+              const digits = phone
+                ? String(phone).replace(/\D/g, "").length === 10
+                  ? "91" + String(phone).replace(/\D/g, "")
+                  : String(phone).replace(/\D/g, "")
+                : "";
+              const activeReview = facultyReview || mentorReview;
+              const text =
+                `📋 *Weekly Progress Review - Week ${entry.weekNumber}*\n\n` +
+                `*Project:* ${project?.title || ""}\n` +
+                `*Task:* ${entry.taskTitle}\n` +
+                `*Status:* ${activeReview?.status || "REVIEWED"}\n` +
+                `*Feedback:* ${activeReview?.feedback || "Reviewed successfully."}\n\n` +
+                `_Sent via SAPMS Academic Portal_`;
+              const url = digits
+                ? `https://wa.me/${digits}?text=${encodeURIComponent(text)}`
+                : `https://wa.me/?text=${encodeURIComponent(text)}`;
+              window.open(url, "_blank", "noopener,noreferrer");
+            }}
+            title="Share Feedback on WhatsApp"
+            style={{ borderColor: "rgba(34,197,94,0.4)", color: "#4ade80", fontWeight: 600 }}
+          >
+            <Share2 size={13} />
+            Share Feedback on WhatsApp
           </button>
         )}
       </div>

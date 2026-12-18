@@ -41,6 +41,7 @@ const STUDENT_SUMMARY_SELECT = {
   name: true,
   enrollmentNumber: true,
   email: true,
+  mobile: true,
   profilePhoto: true,
 };
 

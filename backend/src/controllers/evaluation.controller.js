@@ -584,7 +584,16 @@ const shareStudentResult = asyncHandler(async (req, res) => {
   }
 
   const se = evaluation.studentEvaluations[0];
-  const shareMessage = `Dear ${student.name}, your official result for "${evaluation.project.title}" is published: Total: ${se?.totalMarks || 0} marks (${se?.percentage || 0}%, Grade: ${se?.grade || "—"}). Reviewer feedback: ${se?.feedback || "Completed successfully."}`;
+  const shareMessage =
+    `🎓 *Official Project Evaluation & Grade Report*\n\n` +
+    `*Project:* ${evaluation.project.title}\n` +
+    `*Student:* ${student.name} (${student.enrollmentNumber || ""})\n` +
+    `*Total Score:* ${se?.totalMarks || 0} marks (${se?.percentage || 0}%)\n` +
+    `*Grade:* ${se?.grade || "—"}\n` +
+    (se?.vivaMarks ? `*Viva Marks:* ${se.vivaMarks}\n` : "") +
+    (se?.contributionMarks ? `*Contribution:* ${se.contributionMarks}\n` : "") +
+    `*Faculty/Mentor Feedback:* ${se?.feedback || "Completed successfully."}\n\n` +
+    `📎 _Official Evaluation PDF report downloaded to device — attach file below._`;
 
   if (channel === "email" || !channel) {
     await dispatchMultiChannel({
