@@ -96,13 +96,16 @@ export const PRESENTATION_TYPES = {
 };
 
 export const NOTIFICATION_TONE = {
+  IDEA_SUBMITTED: "purple",
   IDEA_APPROVED: "green",
   IDEA_REJECTED: "red",
   IDEA_CHANGES_REQUIRED: "orange",
   MENTOR_ASSIGNED: "purple",
+  DOCUMENT_UPLOADED: "blue",
   DOCUMENT_APPROVED: "green",
   DOCUMENT_REJECTED: "red",
   DOCUMENT_CHANGES_REQUIRED: "orange",
+  WEEKLY_PROGRESS_SUBMITTED: "blue",
   WEEKLY_PROGRESS_APPROVED: "green",
   WEEKLY_PROGRESS_REJECTED: "red",
   WEEKLY_PROGRESS_REMINDER: "yellow",
@@ -110,8 +113,14 @@ export const NOTIFICATION_TONE = {
   PROJECT_AT_RISK: "orange",
   PROJECT_DELAYED: "red",
   MEETING_SCHEDULED: "blue",
+  MEETING_RESCHEDULED: "orange",
+  MEETING_CANCELLED: "red",
+  MEETING_REMINDER: "yellow",
   PRESENTATION_SCHEDULED: "purple",
+  PRESENTATION_REMINDER: "yellow",
   MARKS_PUBLISHED: "green",
+  PRIVATE_FEEDBACK: "purple",
+  ANNOUNCEMENT: "blue",
   GENERAL: "gray",
 };
 
@@ -137,14 +146,37 @@ export const DEFAULT_MILESTONE_TEMPLATE = [
 
 /** Default marking scheme offered when configuring a subject (spec §50). */
 export const DEFAULT_EVALUATION_CRITERIA = [
-  { name: "Innovation", maxMarks: 10 },
-  { name: "Implementation", maxMarks: 25 },
-  { name: "Documentation", maxMarks: 15 },
-  { name: "Testing", maxMarks: 10 },
-  { name: "Presentation", maxMarks: 15 },
-  { name: "Viva", maxMarks: 15 },
-  { name: "Mentor Evaluation", maxMarks: 10 },
+  { name: "Innovation", maxMarks: 10, scope: "TEAM" },
+  { name: "Implementation", maxMarks: 25, scope: "TEAM" },
+  { name: "Documentation", maxMarks: 15, scope: "TEAM" },
+  { name: "Testing", maxMarks: 10, scope: "TEAM" },
+  { name: "Presentation", maxMarks: 15, scope: "TEAM" },
+  { name: "Viva", maxMarks: 15, scope: "INDIVIDUAL" },
+  { name: "Mentor Evaluation", maxMarks: 10, scope: "TEAM" },
 ];
+
+export const EVALUATION_REVIEWS = [
+  { key: "REVIEW_1", label: "Review 1", shortLabel: "R1" },
+  { key: "REVIEW_2", label: "Review 2", shortLabel: "R2" },
+  { key: "FINAL_REVIEW", label: "Final Review", shortLabel: "Final" },
+];
+
+export const DEFAULT_REVIEW_SCHEMES = {
+  REVIEW_1: [
+    { name: "Content & Communication", maxMarks: 10, scope: "TEAM" },
+    { name: "Literature Survey", maxMarks: 5, scope: "TEAM" },
+    { name: "SDG Goals", maxMarks: 5, scope: "TEAM" },
+    { name: "Objectives", maxMarks: 5, scope: "TEAM" },
+    { name: "Question & Answer", maxMarks: 5, scope: "INDIVIDUAL" },
+  ],
+  REVIEW_2: [
+    { name: "System Architecture & Design", maxMarks: 15, scope: "TEAM" },
+    { name: "Prototype / Module Progress", maxMarks: 20, scope: "TEAM" },
+    { name: "Documentation & Testing", maxMarks: 5, scope: "TEAM" },
+    { name: "Individual Contribution & Q&A", maxMarks: 10, scope: "INDIVIDUAL" },
+  ],
+  FINAL_REVIEW: DEFAULT_EVALUATION_CRITERIA,
+};
 
 /** Chart palette — matches the design tokens in index.css. */
 export const CHART_COLORS = [

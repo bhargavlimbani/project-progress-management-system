@@ -83,6 +83,7 @@ async function login(req, res, next) {
         semester: userData.semester?.number,
         academicYear: userData.academicYear?.label,
         profilePhoto: userData.profilePhoto,
+        whatsappConsent: Boolean(userData.whatsappConsent),
       };
     } else {
       profile = {
@@ -91,6 +92,7 @@ async function login(req, res, next) {
         email: userData.email,
         role: userData.role,
         profilePhoto: userData.profilePhoto,
+        whatsappConsent: Boolean(userData.whatsappConsent),
         ...(userData.faculty && { facultyId: userData.faculty.facultyId }),
         ...(userData.mentor && { mentorId: userData.mentor.mentorId }),
       };

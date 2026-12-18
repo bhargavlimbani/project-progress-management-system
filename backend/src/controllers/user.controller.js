@@ -14,6 +14,7 @@ const SAFE_USER = {
   role: true,
   isActive: true,
   profilePhoto: true,
+  whatsappConsent: true,
   createdAt: true,
 };
 
@@ -93,7 +94,7 @@ const setUserActive = asyncHandler(async (req, res) => {
  * deliberately not editable here — those are admin operations.
  */
 const updateOwnProfile = asyncHandler(async (req, res) => {
-  const { name, mobile, expertise, designation } = req.body;
+  const { name, mobile, expertise, designation, whatsappConsent } = req.body;
   const { id, role } = req.user;
 
   if (role === "STUDENT") {
@@ -102,6 +103,7 @@ const updateOwnProfile = asyncHandler(async (req, res) => {
       data: {
         ...(name && { name }),
         ...(mobile !== undefined && { mobile }),
+        ...(whatsappConsent !== undefined && { whatsappConsent: Boolean(whatsappConsent) }),
       },
     });
     const { passwordHash, activationToken, ...safe } = student;
@@ -110,7 +112,10 @@ const updateOwnProfile = asyncHandler(async (req, res) => {
 
   const user = await prisma.user.update({
     where: { id },
-    data: { ...(name && { name }) },
+    data: {
+      ...(name && { name }),
+      ...(whatsappConsent !== undefined && { whatsappConsent: Boolean(whatsappConsent) }),
+    },
     select: SAFE_USER,
   });
 

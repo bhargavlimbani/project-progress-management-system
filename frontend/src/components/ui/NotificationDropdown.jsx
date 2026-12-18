@@ -54,11 +54,29 @@ export default function NotificationDropdown() {
   useEffect(() => {
     if (!socket) return undefined;
     const onNotification = (payload) => {
-      setUnread((n) => n + 1);
-      setItems((prev) => [payload, ...prev]);
+      if (!payload) return;
+      setItems((prev) => {
+        if (payload.id && prev.some((n) => n.id === payload.id)) return prev;
+        setUnread((n) => n + 1);
+        return [payload, ...prev];
+      });
+    };
+    const onRead = ({ ids } = {}) => {
+      if (!ids || ids.length === 0) {
+        setItems((prev) => prev.map((n) => ({ ...n, isRead: true })));
+        setUnread(0);
+      } else {
+        const idSet = new Set(ids);
+        setItems((prev) => prev.map((n) => (idSet.has(n.id) ? { ...n, isRead: true } : n)));
+        loadCount();
+      }
     };
     socket.on("notification", onNotification);
-    return () => socket.off("notification", onNotification);
+    socket.on("notifications:read", onRead);
+    return () => {
+      socket.off("notification", onNotification);
+      socket.off("notifications:read", onRead);
+    };
   }, [socket]);
 
   // Close on outside click / Escape.

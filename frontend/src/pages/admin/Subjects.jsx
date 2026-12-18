@@ -10,6 +10,8 @@ import { apiErrorMessage } from "../../utils/format.js";
 import {
   DEFAULT_MILESTONE_TEMPLATE,
   DEFAULT_EVALUATION_CRITERIA,
+  EVALUATION_REVIEWS,
+  DEFAULT_REVIEW_SCHEMES,
 } from "../../utils/constants.js";
 import {
   PageHeader, DataTable, Modal, ConfirmationDialog, SearchBar, StatusBadge, Tabs,
@@ -458,8 +460,13 @@ export default function Subjects() {
  */
 function SubjectConfigModal({ subject, onClose }) {
   const [tab, setTab] = useState("timeline");
+  const [reviewType, setReviewType] = useState("REVIEW_1");
   const [milestones, setMilestones] = useState([]);
-  const [criteria, setCriteria] = useState([]);
+  const [criteriaByReview, setCriteriaByReview] = useState({
+    REVIEW_1: [],
+    REVIEW_2: [],
+    FINAL_REVIEW: [],
+  });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
 
@@ -474,13 +481,36 @@ function SubjectConfigModal({ subject, onClose }) {
         const rows = Array.isArray(m.value.data) ? m.value.data : m.value.data?.templates || [];
         setMilestones(rows);
       }
-      if (c.status === "fulfilled") setCriteria(c.value.data?.criteria || []);
+      if (c.status === "fulfilled") {
+        const grouped = c.value.data?.criteriaByReview;
+        if (grouped) {
+          setCriteriaByReview({
+            REVIEW_1: (grouped.REVIEW_1 || []).filter((x) => x.isActive !== false),
+            REVIEW_2: (grouped.REVIEW_2 || []).filter((x) => x.isActive !== false),
+            FINAL_REVIEW: (grouped.FINAL_REVIEW || []).filter((x) => x.isActive !== false),
+          });
+        } else {
+          setCriteriaByReview({
+            REVIEW_1: [],
+            REVIEW_2: [],
+            FINAL_REVIEW: (c.value.data?.criteria || []).filter((x) => x.isActive !== false),
+          });
+        }
+      }
       setLoading(false);
     });
     return () => {
       active = false;
     };
   }, [subject.id]);
+
+  const criteria = criteriaByReview[reviewType] || [];
+  const setCriteria = (updater) => {
+    setCriteriaByReview((prev) => ({
+      ...prev,
+      [reviewType]: typeof updater === "function" ? updater(prev[reviewType] || []) : updater,
+    }));
+  };
 
   const totalWeight = milestones.reduce((s, m) => s + Number(m.weight || 0), 0);
   const totalMarks = criteria.reduce((s, c) => s + Number(c.maxMarks || 0), 0);
@@ -504,8 +534,10 @@ function SubjectConfigModal({ subject, onClose }) {
   };
 
   const seedCriteria = () => {
-    setCriteria(DEFAULT_EVALUATION_CRITERIA.map((c) => ({ ...c, description: "" })));
-    toast.success("Loaded the default 100-mark scheme.");
+    const template = DEFAULT_REVIEW_SCHEMES[reviewType] || DEFAULT_EVALUATION_CRITERIA;
+    setCriteria(template.map((c) => ({ ...c, scope: c.scope || "TEAM", description: "" })));
+    const label = EVALUATION_REVIEWS.find((r) => r.key === reviewType)?.label || reviewType;
+    toast.success(`Loaded default scheme for ${label}.`);
   };
 
   const updateMilestone = (index, patch) =>
@@ -521,8 +553,10 @@ function SubjectConfigModal({ subject, onClose }) {
         await subjectApi.upsertMilestoneTemplates(subject.id, { templates: milestones });
         toast.success("Milestone template saved.");
       } else {
-        await evaluationApi.upsertCriteria(subject.id, criteria);
-        toast.success("Marking scheme saved.");
+        const { data } = await evaluationApi.upsertCriteria(subject.id, criteria, reviewType);
+        setCriteria((data.criteria || []).filter((x) => x.isActive !== false));
+        const label = EVALUATION_REVIEWS.find((r) => r.key === reviewType)?.label || reviewType;
+        toast.success(`${label} marking scheme saved.`);
       }
     } catch (err) {
       toast.error(apiErrorMessage(err));
@@ -670,9 +704,30 @@ function SubjectConfigModal({ subject, onClose }) {
         </>
       ) : (
         <>
+          <div className="flex gap-2 mb-4" style={{ flexWrap: "wrap" }}>
+            {EVALUATION_REVIEWS.map((r) => {
+              const activeRev = reviewType === r.key;
+              const revTotal = (criteriaByReview[r.key] || []).reduce(
+                (s, c) => s + Number(c.maxMarks || 0),
+                0
+              );
+              return (
+                <button
+                  key={r.key}
+                  type="button"
+                  onClick={() => setReviewType(r.key)}
+                  className={`btn btn-sm ${activeRev ? "btn-primary" : "btn-secondary"}`}
+                >
+                  {r.label} ({revTotal}m)
+                </button>
+              );
+            })}
+          </div>
+
           <div className="flex items-center justify-between mb-4" style={{ flexWrap: "wrap", gap: 10 }}>
             <p style={{ fontSize: "0.8125rem", color: "var(--slate-400)", maxWidth: 400 }}>
-              Criteria used when the final evaluation is recorded for projects in this subject.
+              Rubric criteria &amp; max marks for{" "}
+              <strong>{EVALUATION_REVIEWS.find((r) => r.key === reviewType)?.label}</strong>.
             </p>
             <button type="button" className="btn btn-secondary btn-sm" onClick={seedCriteria}>
               <Sparkles size={14} />
@@ -682,7 +737,17 @@ function SubjectConfigModal({ subject, onClose }) {
 
           {!criteria.length ? (
             <div style={{ padding: 30, textAlign: "center", color: "var(--slate-500)", fontSize: "0.875rem" }}>
-              No marking scheme yet. Load the default 100-mark scheme to get started.
+              No marking scheme yet for this review. Load the default scheme or add criteria below.
+              <div style={{ marginTop: 12 }}>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={() => setCriteria([{ name: "", maxMarks: 10, scope: "TEAM" }])}
+                >
+                  <Plus size={14} />
+                  Add criterion
+                </button>
+              </div>
             </div>
           ) : (
             <>
@@ -690,7 +755,7 @@ function SubjectConfigModal({ subject, onClose }) {
                 {criteria.map((c, i) => (
                   <div
                     key={c.id || i}
-                    style={{ display: "grid", gridTemplateColumns: "1fr 92px 40px", gap: 10 }}
+                    style={{ display: "grid", gridTemplateColumns: "1fr 125px 86px 40px", gap: 10 }}
                   >
                     <input
                       className="form-input"
@@ -698,6 +763,15 @@ function SubjectConfigModal({ subject, onClose }) {
                       onChange={(e) => updateCriterion(i, { name: e.target.value })}
                       placeholder="Criterion name"
                     />
+                    <select
+                      className="form-input"
+                      value={c.scope || "TEAM"}
+                      onChange={(e) => updateCriterion(i, { scope: e.target.value })}
+                      title="Criterion scope"
+                    >
+                      <option value="TEAM">Team</option>
+                      <option value="INDIVIDUAL">Individual</option>
+                    </select>
                     <input
                       className="form-input"
                       type="number"
@@ -731,7 +805,7 @@ function SubjectConfigModal({ subject, onClose }) {
                 <button
                   type="button"
                   className="btn btn-secondary btn-sm"
-                  onClick={() => setCriteria((prev) => [...prev, { name: "", maxMarks: 10 }])}
+                  onClick={() => setCriteria((prev) => [...prev, { name: "", maxMarks: 10, scope: "TEAM" }])}
                 >
                   <Plus size={14} />
                   Add criterion

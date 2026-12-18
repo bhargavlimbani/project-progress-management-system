@@ -1,20 +1,25 @@
 const prisma = require("../config/prisma");
-const { notifyStudent, notifyUser } = require("../services/notification.service");
+const { dispatchMultiChannel } = require("../services/channelNotification.service");
 const { logActivity } = require("../services/activityLog.service");
 const { uploadFile } = require("../services/storage.service");
+const { getAccessibleProject } = require("../services/access.service");
+const { SAFE_USER_SELECT, STUDENT_SUMMARY_SELECT } = require("../utils/safeFields");
 
 async function getDocuments(req, res, next) {
   try {
     const { projectId } = req.params;
+    const accessible = await getAccessibleProject(req.user, projectId);
+    if (!accessible) return res.status(404).json({ message: "Project not found or not accessible." });
+
     const docs = await prisma.document.findMany({
       where: { projectId },
       include: {
-        student: true,
+        student: { select: STUDENT_SUMMARY_SELECT },
         versions: {
           orderBy: { version: "desc" },
           include: {
-            faculty: { include: { user: true } },
-            mentor: { include: { user: true } },
+            faculty: { include: { user: { select: SAFE_USER_SELECT } } },
+            mentor: { include: { user: { select: SAFE_USER_SELECT } } },
           },
         },
       },
@@ -34,26 +39,29 @@ async function uploadDocument(req, res, next) {
     if (!type) return res.status(400).json({ message: "Document type is required." });
     if (!file) return res.status(400).json({ message: "File is required." });
 
+    const accessible = await getAccessibleProject(req.user, projectId, {
+      faculty: { include: { user: true } },
+      mentor: { include: { user: true } },
+    });
+    if (!accessible) return res.status(404).json({ message: "Project not found or not accessible." });
+
     const student = await prisma.student.findUnique({ where: { id: studentId } });
     if (!student) return res.status(404).json({ message: "Student not found." });
 
-    // Check if document of this type already exists
     const existingDoc = await prisma.document.findFirst({
       where: { projectId, type },
       include: { versions: { orderBy: { version: "desc" }, take: 1 } },
     });
 
-    // Stored under a generated key — the client's filename is kept for display
-    // only, never used as a path.
     const stored = await uploadFile(file, "documents");
     const nextVersion = existingDoc ? (existingDoc.versions[0]?.version || 0) + 1 : 1;
 
-    await prisma.$transaction(async (tx) => {
+    const createdVersion = await prisma.$transaction(async (tx) => {
       let doc = existingDoc;
       if (!doc) {
         doc = await tx.document.create({ data: { projectId, studentId: student.id, type } });
       }
-      await tx.documentVersion.create({
+      return tx.documentVersion.create({
         data: {
           documentId: doc.id,
           version: nextVersion,
@@ -66,28 +74,65 @@ async function uploadDocument(req, res, next) {
       });
     });
 
-    // Notify faculty and mentor for review
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
-      include: { faculty: { include: { user: true } }, mentor: { include: { user: true } } },
-    });
-
-    if (project?.faculty) {
-      await notifyUser({
-        userId: project.faculty.userId,
-        type: "GENERAL",
+    if (accessible.faculty?.user) {
+      await dispatchMultiChannel({
+        dedupKey: `doc-uploaded-${createdVersion.id}-${accessible.faculty.userId}`,
+        channels: ["IN_APP", "EMAIL"],
+        recipient: {
+          id: accessible.faculty.userId,
+          userId: accessible.faculty.userId,
+          name: accessible.faculty.user.name,
+          email: accessible.faculty.user.email,
+          mobile: accessible.faculty.mobile,
+          role: "FACULTY",
+          whatsappConsent: accessible.faculty.user.whatsappConsent,
+        },
         title: "Document Uploaded",
-        body: `New ${type} document (v${nextVersion}) uploaded for review in "${project.title}".`,
-        link: `/faculty/projects/${projectId}/documents`,
+        body: `New ${type} document (v${nextVersion}) uploaded for review in "${accessible.title}".`,
+        link: `/faculty/projects/${projectId}?tab=documents`,
+        emailTemplate: "documentEvent",
+        emailData: {
+          projectTitle: accessible.title,
+          docType: type,
+          version: nextVersion,
+          statusLabel: "Uploaded for Review",
+        },
+        metadata: {
+          notificationType: "DOCUMENT_UPLOADED",
+          projectId,
+          eventId: createdVersion.id,
+        },
       });
     }
-    if (project?.mentor) {
-      await notifyUser({
-        userId: project.mentor.userId,
-        type: "GENERAL",
+
+    if (accessible.mentor?.user) {
+      await dispatchMultiChannel({
+        dedupKey: `doc-uploaded-${createdVersion.id}-${accessible.mentor.userId}`,
+        channels: ["IN_APP", "EMAIL"],
+        recipient: {
+          id: accessible.mentor.userId,
+          userId: accessible.mentor.userId,
+          name: accessible.mentor.user.name,
+          email: accessible.mentor.user.email,
+          mobile: accessible.mentor.mobile,
+          role: "MENTOR",
+          whatsappConsent: accessible.mentor.user.whatsappConsent,
+        },
         title: "Document Uploaded",
-        body: `New ${type} document (v${nextVersion}) uploaded for review in "${project.title}".`,
-        link: `/mentor/projects/${projectId}/documents`,
+        body: `New ${type} document (v${nextVersion}) uploaded for review in "${accessible.title}".`,
+        link: `/mentor/projects/${projectId}?tab=documents`,
+        emailTemplate: "documentEvent",
+        emailData: {
+          projectTitle: accessible.title,
+          docType: type,
+          version: nextVersion,
+          statusLabel: "Uploaded for Review",
+        },
+        metadata: {
+          notificationType: "DOCUMENT_UPLOADED",
+          projectId,
+          eventId: createdVersion.id,
+        },
       });
     }
 
@@ -104,9 +149,18 @@ async function reviewDocumentVersion(req, res, next) {
 
     const version = await prisma.documentVersion.findUnique({
       where: { id: versionId },
-      include: { document: { include: { project: { include: { members: true } } } } },
+      include: {
+        document: {
+          include: {
+            project: { include: { members: { include: { student: true } } } },
+          },
+        },
+      },
     });
     if (!version) return res.status(404).json({ message: "Document version not found." });
+
+    const accessible = await getAccessibleProject(req.user, version.document.projectId);
+    if (!accessible) return res.status(404).json({ message: "Project not accessible." });
 
     let data = { status, comments, reviewedAt: new Date() };
     if (role === "FACULTY" || role === "ADMIN") {
@@ -119,15 +173,42 @@ async function reviewDocumentVersion(req, res, next) {
 
     await prisma.documentVersion.update({ where: { id: versionId }, data });
 
-    // Notify students
-    const notifType = status === "APPROVED" ? "DOCUMENT_APPROVED" : status === "REJECTED" ? "DOCUMENT_REJECTED" : "DOCUMENT_CHANGES_REQUIRED";
+    const notifType =
+      status === "APPROVED"
+        ? "DOCUMENT_APPROVED"
+        : status === "REJECTED"
+          ? "DOCUMENT_REJECTED"
+          : "DOCUMENT_CHANGES_REQUIRED";
+    const statusLabel = status.replace(/_/g, " ");
+
     for (const m of version.document.project.members) {
-      await notifyStudent({
-        studentId: m.studentId,
-        type: notifType,
-        title: `Document ${status.replace("_", " ")}`,
-        body: comments || `Your document has been ${status.toLowerCase().replace("_", " ")}.`,
-        link: `/student/projects/${version.document.projectId}/documents`,
+      await dispatchMultiChannel({
+        dedupKey: `doc-reviewed-${versionId}-${status}-${Date.now()}-${m.studentId}`,
+        channels: ["IN_APP", "EMAIL"],
+        recipient: {
+          id: m.student.id,
+          studentId: m.student.id,
+          name: m.student.name,
+          email: m.student.email,
+          mobile: m.student.mobile,
+          whatsappConsent: m.student.whatsappConsent,
+          isStudent: true,
+        },
+        title: `Document ${statusLabel}`,
+        body: comments || `Your ${version.document.type} document (v${version.version}) has been ${statusLabel.toLowerCase()}.`,
+        link: `/student/projects/${version.document.projectId}?tab=documents`,
+        emailTemplate: "documentEvent",
+        emailData: {
+          projectTitle: version.document.project.title,
+          docType: version.document.type,
+          version: version.version,
+          statusLabel,
+        },
+        metadata: {
+          notificationType: notifType,
+          projectId: version.document.projectId,
+          eventId: versionId,
+        },
       });
     }
 

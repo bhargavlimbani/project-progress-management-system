@@ -4,7 +4,7 @@ const ApiError = require("../utils/ApiError");
 const { parsePagination, paginated } = require("../utils/pagination");
 const { logActivity } = require("../services/activityLog.service");
 const { scopeProjectWhere, facultyOf, mentorOf } = require("../services/access.service");
-const { dispatchMultiChannel } = require("../services/channelNotification.service");
+const { dispatchMultiChannel, cancelOutdatedReminders } = require("../services/channelNotification.service");
 
 const meetingInclude = {
   project: {
@@ -100,7 +100,9 @@ const createMeeting = asyncHandler(async (req, res) => {
   });
 
   // Multi-channel notification to students
-  const formattedDate = new Date(scheduledAt).toLocaleString("en-IN", { timeZone: timeZone || "Asia/Kolkata" });
+  const tz = timeZone || "Asia/Kolkata";
+  const formattedDate = new Date(scheduledAt).toLocaleString("en-IN", { timeZone: tz });
+  const locationLabel = venue || meetLink || "Online";
   for (const m of project.members) {
     await dispatchMultiChannel({
       dedupKey: `meeting-created-${meeting.id}-${m.student.id}`,
@@ -111,12 +113,21 @@ const createMeeting = asyncHandler(async (req, res) => {
         name: m.student.name,
         email: m.student.email,
         mobile: m.student.mobile,
+        whatsappConsent: m.student.whatsappConsent,
         isStudent: true,
       },
       title: "Review / Meeting Scheduled",
-      body: `"${title}" has been scheduled on ${formattedDate} (${timeZone || "Asia/Kolkata"}). ${venue ? `Venue: ${venue}` : ""}${meetLink ? `Link: ${meetLink}` : ""}`,
+      body: `"${title}" has been scheduled on ${formattedDate} (${tz}). ${venue ? `Venue: ${venue}` : ""}${meetLink ? `Link: ${meetLink}` : ""}`,
       link: `/student/projects/${projectId}`,
-      metadata: { notificationType: "MEETING_SCHEDULED", meetingId: meeting.id, projectId },
+      emailTemplate: "meetingEvent",
+      emailData: {
+        title,
+        projectTitle: project.title,
+        scheduledAtLabel: `${formattedDate} (${tz})`,
+        locationLabel,
+        actionLabel: "Scheduled",
+      },
+      metadata: { notificationType: "MEETING_SCHEDULED", meetingId: meeting.id, eventId: meeting.id, projectId },
     });
   }
 
@@ -135,8 +146,9 @@ const createMeeting = asyncHandler(async (req, res) => {
 const updateMeeting = asyncHandler(async (req, res) => {
   const { title, scheduledAt, timeZone, duration, type, venue, meetLink, agenda, rescheduleReason } = req.body;
 
-  const existing = await prisma.meeting.findUnique({
-    where: { id: req.params.id },
+  const scope = await scopeProjectWhere(req.user);
+  const existing = await prisma.meeting.findFirst({
+    where: { id: req.params.id, project: scope },
     include: {
       project: {
         include: {
@@ -166,16 +178,17 @@ const updateMeeting = asyncHandler(async (req, res) => {
       ...(isRescheduled && {
         status: "RESCHEDULED",
         rescheduleReason: rescheduleReason || "Date or time updated by reviewer",
-        reminderSentAt: null, // Allow a new reminder for the new time
+        reminderSentAt: null, // Reset 24h & 1h reminders for new schedule
+        reminder1hSentAt: null,
       }),
     },
     include: meetingInclude,
   });
 
   if (isRescheduled) {
-    const formattedDate = new Date(meeting.scheduledAt).toLocaleString("en-IN", {
-      timeZone: meeting.timeZone || "Asia/Kolkata",
-    });
+    await cancelOutdatedReminders({ eventId: meeting.id, reason: "Meeting rescheduled" });
+    const tz = meeting.timeZone || "Asia/Kolkata";
+    const formattedDate = new Date(meeting.scheduledAt).toLocaleString("en-IN", { timeZone: tz });
 
     for (const m of existing.project.members) {
       await dispatchMultiChannel({
@@ -187,12 +200,27 @@ const updateMeeting = asyncHandler(async (req, res) => {
           name: m.student.name,
           email: m.student.email,
           mobile: m.student.mobile,
+          whatsappConsent: m.student.whatsappConsent,
           isStudent: true,
         },
         title: "Meeting Rescheduled",
         body: `"${meeting.title}" has been rescheduled to ${formattedDate}. Reason: ${meeting.rescheduleReason || "Schedule updated."}`,
         link: `/student/projects/${meeting.projectId}`,
-        metadata: { notificationType: "MEETING_SCHEDULED", meetingId: meeting.id },
+        emailTemplate: "meetingEvent",
+        emailData: {
+          title: meeting.title,
+          projectTitle: existing.project.title,
+          scheduledAtLabel: `${formattedDate} (${tz})`,
+          locationLabel: meeting.venue || meeting.meetLink || "Online",
+          actionLabel: "Rescheduled",
+          reason: meeting.rescheduleReason,
+        },
+        metadata: {
+          notificationType: "MEETING_RESCHEDULED",
+          meetingId: meeting.id,
+          eventId: meeting.id,
+          projectId: meeting.projectId,
+        },
       });
     }
 
@@ -212,8 +240,9 @@ const updateMeeting = asyncHandler(async (req, res) => {
 const cancelMeeting = asyncHandler(async (req, res) => {
   const { cancelReason } = req.body;
 
-  const existing = await prisma.meeting.findUnique({
-    where: { id: req.params.id },
+  const scope = await scopeProjectWhere(req.user);
+  const existing = await prisma.meeting.findFirst({
+    where: { id: req.params.id, project: scope },
     include: {
       project: {
         include: {
@@ -229,9 +258,13 @@ const cancelMeeting = asyncHandler(async (req, res) => {
     data: {
       status: "CANCELLED",
       cancelReason: cancelReason || "Cancelled by reviewer",
+      reminderSentAt: null,
+      reminder1hSentAt: null,
     },
     include: meetingInclude,
   });
+
+  await cancelOutdatedReminders({ eventId: meeting.id, reason: "Meeting cancelled" });
 
   for (const m of existing.project.members) {
     await dispatchMultiChannel({
@@ -243,12 +276,25 @@ const cancelMeeting = asyncHandler(async (req, res) => {
         name: m.student.name,
         email: m.student.email,
         mobile: m.student.mobile,
+        whatsappConsent: m.student.whatsappConsent,
         isStudent: true,
       },
       title: "Meeting Cancelled",
       body: `"${meeting.title}" has been cancelled. Reason: ${meeting.cancelReason}`,
       link: `/student/projects/${meeting.projectId}`,
-      metadata: { meetingId: meeting.id },
+      emailTemplate: "meetingEvent",
+      emailData: {
+        title: meeting.title,
+        projectTitle: existing.project.title,
+        actionLabel: "Cancelled",
+        reason: meeting.cancelReason,
+      },
+      metadata: {
+        notificationType: "MEETING_CANCELLED",
+        meetingId: meeting.id,
+        eventId: meeting.id,
+        projectId: meeting.projectId,
+      },
     });
   }
 
@@ -267,8 +313,9 @@ const cancelMeeting = asyncHandler(async (req, res) => {
 const completeMeeting = asyncHandler(async (req, res) => {
   const { feedback } = req.body;
 
-  const existing = await prisma.meeting.findUnique({
-    where: { id: req.params.id },
+  const scope = await scopeProjectWhere(req.user);
+  const existing = await prisma.meeting.findFirst({
+    where: { id: req.params.id, project: scope },
     include: {
       project: {
         include: {
@@ -300,12 +347,25 @@ const completeMeeting = asyncHandler(async (req, res) => {
         name: m.student.name,
         email: m.student.email,
         mobile: m.student.mobile,
+        whatsappConsent: m.student.whatsappConsent,
         isStudent: true,
       },
       title: "Review / Meeting Completed",
       body: `Review "${meeting.title}" has been marked complete. Reviewer Feedback: ${feedback || "No additional remarks."}`,
       link: `/student/projects/${meeting.projectId}`,
-      metadata: { meetingId: meeting.id },
+      emailTemplate: "meetingEvent",
+      emailData: {
+        title: meeting.title,
+        projectTitle: existing.project.title,
+        actionLabel: "Completed",
+        reason: feedback || "No additional remarks.",
+      },
+      metadata: {
+        notificationType: "GENERAL",
+        meetingId: meeting.id,
+        eventId: meeting.id,
+        projectId: meeting.projectId,
+      },
     });
   }
 
@@ -322,8 +382,11 @@ const completeMeeting = asyncHandler(async (req, res) => {
 });
 
 const deleteMeeting = asyncHandler(async (req, res) => {
-  const meeting = await prisma.meeting.findUnique({ where: { id: req.params.id } });
+  const scope = await scopeProjectWhere(req.user);
+  const meeting = await prisma.meeting.findFirst({ where: { id: req.params.id, project: scope } });
   if (!meeting) throw ApiError.notFound("Meeting not found.");
+
+  await cancelOutdatedReminders({ eventId: meeting.id, reason: "Meeting deleted" });
 
   // Soft cancel by default, or hard delete if draft/already cancelled
   if (meeting.status === "CANCELLED") {
@@ -333,66 +396,147 @@ const deleteMeeting = asyncHandler(async (req, res) => {
 
   await prisma.meeting.update({
     where: { id: req.params.id },
-    data: { status: "CANCELLED", cancelReason: "Removed by user" },
+    data: { status: "CANCELLED", cancelReason: "Removed by user", reminderSentAt: null, reminder1hSentAt: null },
   });
   res.json({ message: "Meeting cancelled." });
 });
 
 /**
- * Sweeper function to dispatch reminders for meetings starting in the next 24 hours.
+ * Sweeper function to dispatch 24h & 1h reminders for upcoming scheduled meetings.
  */
-async function sendUpcomingMeetingReminders() {
+async function sendUpcomingMeetingReminders(cfg = { REMINDER_24H_ENABLED: true, REMINDER_1H_ENABLED: true }) {
   const now = new Date();
   const in24h = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  const in1h = new Date(now.getTime() + 60 * 60 * 1000);
 
-  const upcomingMeetings = await prisma.meeting.findMany({
-    where: {
-      status: { in: ["SCHEDULED", "RESCHEDULED"] },
-      scheduledAt: { gte: now, lte: in24h },
-      reminderSentAt: null,
-    },
-    include: {
-      project: {
-        include: {
-          members: { include: { student: true } },
+  let count24h = 0;
+  let count1h = 0;
+
+  if (cfg.REMINDER_24H_ENABLED !== false) {
+    const upcomingMeetings = await prisma.meeting.findMany({
+      where: {
+        status: { in: ["SCHEDULED", "RESCHEDULED"] },
+        scheduledAt: { gte: now, lte: in24h },
+        reminderSentAt: null,
+      },
+      include: {
+        project: {
+          include: {
+            members: { include: { student: true } },
+          },
         },
       },
-    },
-  });
-
-  let count = 0;
-  for (const m of upcomingMeetings) {
-    const formattedDate = new Date(m.scheduledAt).toLocaleString("en-IN", {
-      timeZone: m.timeZone || "Asia/Kolkata",
     });
 
-    for (const member of m.project.members) {
-      await dispatchMultiChannel({
-        dedupKey: `meeting-reminder-24h-${m.id}-${member.student.id}`,
-        channels: ["IN_APP", "EMAIL", "WHATSAPP"],
-        recipient: {
-          id: member.student.id,
-          studentId: member.student.id,
-          name: member.student.name,
-          email: member.student.email,
-          mobile: member.student.mobile,
-          isStudent: true,
-        },
-        title: "Reminder: Upcoming Project Review / Meeting",
-        body: `You have an upcoming review "${m.title}" scheduled for ${formattedDate} (${m.timeZone}). Venue: ${m.venue || "Online"}.`,
-        link: `/student/projects/${m.projectId}`,
-        metadata: { notificationType: "MEETING_SCHEDULED", meetingId: m.id },
+    for (const m of upcomingMeetings) {
+      const tz = m.timeZone || "Asia/Kolkata";
+      const formattedDate = new Date(m.scheduledAt).toLocaleString("en-IN", { timeZone: tz });
+      const ts = new Date(m.scheduledAt).getTime();
+
+      for (const member of m.project.members) {
+        await dispatchMultiChannel({
+          dedupKey: `meeting-reminder-24h-${m.id}-${ts}-${member.student.id}`,
+          channels: ["IN_APP", "EMAIL", "WHATSAPP"],
+          recipient: {
+            id: member.student.id,
+            studentId: member.student.id,
+            name: member.student.name,
+            email: member.student.email,
+            mobile: member.student.mobile,
+            whatsappConsent: member.student.whatsappConsent,
+            isStudent: true,
+          },
+          title: "Reminder: Upcoming Project Review / Meeting",
+          body: `You have an upcoming review "${m.title}" scheduled for ${formattedDate} (${tz}). Venue: ${m.venue || m.meetLink || "Online"}.`,
+          link: `/student/projects/${m.projectId}`,
+          emailTemplate: "meetingEvent",
+          emailData: {
+            title: m.title,
+            projectTitle: m.project.title,
+            scheduledAtLabel: `${formattedDate} (${tz})`,
+            locationLabel: m.venue || m.meetLink || "Online",
+            actionLabel: "24-Hour Reminder",
+          },
+          metadata: {
+            notificationType: "MEETING_REMINDER",
+            meetingId: m.id,
+            eventId: m.id,
+            projectId: m.projectId,
+          },
+        });
+      }
+
+      await prisma.meeting.update({
+        where: { id: m.id },
+        data: { reminderSentAt: new Date() },
       });
+      count24h++;
     }
-
-    await prisma.meeting.update({
-      where: { id: m.id },
-      data: { reminderSentAt: new Date() },
-    });
-    count++;
   }
 
-  return { remindersSent: count };
+  if (cfg.REMINDER_1H_ENABLED !== false) {
+    const due1hMeetings = await prisma.meeting.findMany({
+      where: {
+        status: { in: ["SCHEDULED", "RESCHEDULED"] },
+        scheduledAt: { gte: now, lte: in1h },
+        reminder1hSentAt: null,
+      },
+      include: {
+        project: {
+          include: {
+            members: { include: { student: true } },
+          },
+        },
+      },
+    });
+
+    for (const m of due1hMeetings) {
+      const tz = m.timeZone || "Asia/Kolkata";
+      const formattedDate = new Date(m.scheduledAt).toLocaleString("en-IN", { timeZone: tz });
+      const ts = new Date(m.scheduledAt).getTime();
+
+      for (const member of m.project.members) {
+        await dispatchMultiChannel({
+          dedupKey: `meeting-reminder-1h-${m.id}-${ts}-${member.student.id}`,
+          channels: ["IN_APP", "EMAIL"],
+          recipient: {
+            id: member.student.id,
+            studentId: member.student.id,
+            name: member.student.name,
+            email: member.student.email,
+            mobile: member.student.mobile,
+            whatsappConsent: member.student.whatsappConsent,
+            isStudent: true,
+          },
+          title: "1h Reminder: Meeting Starting Soon",
+          body: `Meeting "${m.title}" starts within 1 hour (${formattedDate} ${tz}). ${m.venue || m.meetLink || "Online"}.`,
+          link: `/student/projects/${m.projectId}`,
+          emailTemplate: "meetingEvent",
+          emailData: {
+            title: m.title,
+            projectTitle: m.project.title,
+            scheduledAtLabel: `${formattedDate} (${tz})`,
+            locationLabel: m.venue || m.meetLink || "Online",
+            actionLabel: "1-Hour Reminder",
+          },
+          metadata: {
+            notificationType: "MEETING_REMINDER",
+            meetingId: m.id,
+            eventId: m.id,
+            projectId: m.projectId,
+          },
+        });
+      }
+
+      await prisma.meeting.update({
+        where: { id: m.id },
+        data: { reminder1hSentAt: new Date() },
+      });
+      count1h++;
+    }
+  }
+
+  return { remindersSent: count24h, reminders1hSent: count1h };
 }
 
 module.exports = {

@@ -1,19 +1,23 @@
 import { useEffect, useState } from "react";
+import { useSearchParams } from "react-router-dom";
 import toast from "react-hot-toast";
 import {
   Trophy, Save, Loader2, Award, Lock, CheckCircle2, Download,
-  Mail, Share2, Users, User, ExternalLink, AlertCircle
+  Mail, Share2, Users, User, MessageSquare,
 } from "lucide-react";
 import { evaluationApi } from "../../services/index.js";
+import { EVALUATION_REVIEWS } from "../../utils/constants.js";
 import { apiErrorMessage, formatDateTime, formatPercent } from "../../utils/format.js";
 import {
   EmptyState, SkeletonCard, ProgressBar, ConfirmationDialog, StatusBadge,
 } from "../../components/ui/index.js";
 
 /**
- * Enhanced evaluation workspace supporting:
+ * Enhanced review-wise evaluation workspace supporting:
+ * - Multiple reviews per project (Review 1, Review 2, Final Review)
+ * - Separate rubric criteria and maximum marks per review
  * - Team/Project criteria marking
- * - Individual student viva, contribution and individual criteria marking
+ * - Individual student viva, contribution, individual criteria & private feedback
  * - Student privacy enforcement
  * - PDF downloads (Student & Project)
  * - Result publishing, email sharing, and manual WhatsApp sharing
@@ -21,7 +25,13 @@ import {
 export default function EvaluationTab({ project, refetch, user }) {
   const canEvaluate = user?.role === "FACULTY" || user?.role === "ADMIN";
   const isStudent = user?.role === "STUDENT";
+  const [searchParams] = useSearchParams();
 
+  const initialReview = EVALUATION_REVIEWS.some((r) => r.key === searchParams.get("review"))
+    ? searchParams.get("review")
+    : "FINAL_REVIEW";
+
+  const [reviewType, setReviewType] = useState(initialReview);
   const [sheet, setSheet] = useState(null);
   const [teamMarks, setTeamMarks] = useState({});
   const [studentEvals, setStudentEvals] = useState({});
@@ -33,12 +43,16 @@ export default function EvaluationTab({ project, refetch, user }) {
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
   const [publishing, setPublishing] = useState(false);
+  const [savingFeedback, setSavingFeedback] = useState(false);
   const [sharing, setSharing] = useState(null);
 
-  const load = async () => {
+  const reviewLabel =
+    EVALUATION_REVIEWS.find((r) => r.key === reviewType)?.label || "Final Review";
+
+  const load = async (targetReview = reviewType) => {
     setLoading(true);
     try {
-      const { data } = await evaluationApi.forProject(project.id);
+      const { data } = await evaluationApi.forProject(project.id, targetReview);
       setSheet(data);
 
       // Populate existing team marks
@@ -91,49 +105,121 @@ export default function EvaluationTab({ project, refetch, user }) {
   };
 
   useEffect(() => {
-    load();
+    load(reviewType);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [project.id]);
+  }, [project.id, reviewType]);
 
-  if (loading) return <SkeletonCard height={320} />;
+  const reviewSelector = (
+    <div
+      className="glass-card"
+      style={{
+        padding: "12px 16px",
+        marginBottom: 16,
+        display: "flex",
+        alignItems: "center",
+        justifyContent: "space-between",
+        flexWrap: "wrap",
+        gap: 10,
+      }}
+    >
+      <div className="flex gap-2" style={{ flexWrap: "wrap" }}>
+        {EVALUATION_REVIEWS.map((r) => {
+          const summary = sheet?.reviewsSummary?.find((s) => s.reviewType === r.key);
+          const isActive = reviewType === r.key;
+          const badge = summary?.isPublished
+            ? "Published"
+            : summary?.exists && !isStudent
+              ? "Draft"
+              : null;
+
+          return (
+            <button
+              key={r.key}
+              type="button"
+              className={`btn btn-sm ${isActive ? "btn-primary" : "btn-secondary"}`}
+              onClick={() => setReviewType(r.key)}
+              style={{ gap: 8 }}
+            >
+              <span>{r.label}</span>
+              {badge && (
+                <span
+                  style={{
+                    fontSize: "0.65rem",
+                    padding: "1px 6px",
+                    borderRadius: 99,
+                    background: summary?.isPublished
+                      ? "rgba(34,197,94,0.22)"
+                      : "rgba(234,179,8,0.22)",
+                    color: summary?.isPublished ? "#4ade80" : "#facc15",
+                  }}
+                >
+                  {badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </div>
+      <div style={{ fontSize: "0.75rem", color: "var(--slate-400)" }}>
+        {reviewType === "FINAL_REVIEW"
+          ? "Final evaluation marks project as Completed upon publish"
+          : "Intermediate review — publishing shares results without closing the project"}
+      </div>
+    </div>
+  );
+
+  if (loading) {
+    return (
+      <div>
+        {reviewSelector}
+        <SkeletonCard height={320} />
+      </div>
+    );
+  }
 
   // Student privacy view: unpublished
   if (isStudent && sheet?.isPublished === false) {
     return (
-      <div className="glass-card" style={{ padding: 32, textAlign: "center" }}>
-        <div
-          style={{
-            width: 60,
-            height: 60,
-            borderRadius: "50%",
-            background: "rgba(59,130,246,0.12)",
-            display: "flex",
-            alignItems: "center",
-            justifyContent: "center",
-            margin: "0 auto 16px",
-          }}
-        >
-          <Lock size={26} color="var(--blue-400)" />
+      <div>
+        {reviewSelector}
+        <div className="glass-card" style={{ padding: 32, textAlign: "center" }}>
+          <div
+            style={{
+              width: 60,
+              height: 60,
+              borderRadius: "50%",
+              background: "rgba(59,130,246,0.12)",
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "center",
+              margin: "0 auto 16px",
+            }}
+          >
+            <Lock size={26} color="var(--blue-400)" />
+          </div>
+          <h3 style={{ fontSize: "1.2rem", fontWeight: 700, marginBottom: 8 }}>
+            {reviewLabel} In Progress
+          </h3>
+          <p style={{ color: "var(--slate-400)", fontSize: "0.875rem", maxWidth: 440, margin: "0 auto" }}>
+            Faculty and mentors are currently conducting {reviewLabel.toLowerCase()}. Your individual
+            evaluation, private comments, and grade report will appear here once published.
+          </p>
         </div>
-        <h3 style={{ fontSize: "1.2rem", fontWeight: 700, marginBottom: 8 }}>
-          Evaluation In Progress
-        </h3>
-        <p style={{ color: "var(--slate-400)", fontSize: "0.875rem", maxWidth: 440, margin: "0 auto" }}>
-          Faculty and mentors are currently conducting final reviews. Your individual evaluation and
-          grade report will appear here as soon as results are officially published.
-        </p>
       </div>
     );
   }
 
   if (!sheet?.criteria?.length) {
     return (
-      <div className="glass-card">
-        <EmptyState
-          icon={Trophy}
-          title="No marking scheme configured"
-          message={`"${project.subject?.name}" has no evaluation criteria yet. An admin can define them under Subjects → configure.`}
-        />
+      <div>
+        {reviewSelector}
+        <div className="glass-card">
+          <EmptyState
+            icon={Trophy}
+            title={`No marking scheme configured for ${reviewLabel}`}
+            message={`"${project.subject?.name}" has no ${reviewLabel} rubric criteria yet. An admin can configure them under Subjects → Marking Scheme.`}
+          />
+        </div>
       </div>
     );
   }
@@ -178,6 +264,7 @@ export default function EvaluationTab({ project, refetch, user }) {
     });
 
     const payload = {
+      reviewType,
       teamMarks: teamCriteria.map((c) => ({
         criteriaId: c.id,
         marksAwarded: Number(teamMarks[c.id]) || 0,
@@ -194,8 +281,12 @@ export default function EvaluationTab({ project, refetch, user }) {
 
     try {
       await evaluationApi.submit(project.id, payload);
-      toast.success(publish ? "Results published! All team members have been notified." : "Draft marks saved.");
-      await load();
+      toast.success(
+        publish
+          ? `${reviewLabel} results published! All team members have been notified.`
+          : `${reviewLabel} draft marks saved.`
+      );
+      await load(reviewType);
       refetch();
     } catch (err) {
       toast.error(apiErrorMessage(err));
@@ -205,12 +296,34 @@ export default function EvaluationTab({ project, refetch, user }) {
     }
   };
 
+  const handleSavePrivateFeedback = async () => {
+    if (!activeStudentId) return;
+    const text = curStudentData.feedback || "";
+    if (!text.trim()) {
+      toast.error("Please enter a private feedback comment before saving.");
+      return;
+    }
+    setSavingFeedback(true);
+    try {
+      const { data } = await evaluationApi.updatePrivateFeedback(project.id, activeStudentId, {
+        reviewType,
+        feedback: text,
+      });
+      toast.success(data.message || "Private feedback saved.");
+      await load(reviewType);
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setSavingFeedback(false);
+    }
+  };
+
   const handleDownloadStudentPdf = (studentId) => {
-    evaluationApi.downloadStudentPdf(project.id, studentId || activeStudentId);
+    evaluationApi.downloadStudentPdf(project.id, studentId || activeStudentId, reviewType);
   };
 
   const handleDownloadProjectPdf = () => {
-    evaluationApi.downloadProjectPdf(project.id);
+    evaluationApi.downloadProjectPdf(project.id, reviewType);
   };
 
   const handleShareTeamResult = async () => {
@@ -218,7 +331,7 @@ export default function EvaluationTab({ project, refetch, user }) {
     try {
       // 1. Download official full Project Evaluation PDF
       try {
-        await evaluationApi.downloadProjectPdf(project.id);
+        await evaluationApi.downloadProjectPdf(project.id, reviewType);
       } catch (pdfErr) {
         console.warn("Could not download project PDF:", pdfErr);
       }
@@ -235,9 +348,10 @@ export default function EvaluationTab({ project, refetch, user }) {
         .join("\n");
 
       const shareText =
-        `🎓 *Official Team Evaluation & Final Marks Report*\n\n` +
+        `🎓 *Official ${reviewLabel} Team Evaluation Report*\n\n` +
         `*Project:* ${project.title}\n` +
-        `*Subject:* ${project.subject?.name || "Academic Project"}\n\n` +
+        `*Subject:* ${project.subject?.name || "Academic Project"}\n` +
+        `*Review:* ${reviewLabel}\n\n` +
         `*Team Assessment Summary:*\n${studentScores}\n\n` +
         `*Faculty Remarks:* ${sheet.evaluation?.facultyRemarks || facultyRemarks || "Completed successfully."}\n\n` +
         `📎 _Official Team Evaluation PDF has been downloaded to attach._`;
@@ -271,12 +385,15 @@ export default function EvaluationTab({ project, refetch, user }) {
       if (channel === "whatsapp") {
         // Automatically download student's official evaluation PDF for attaching in WhatsApp
         try {
-          await evaluationApi.downloadStudentPdf(project.id, sid);
+          await evaluationApi.downloadStudentPdf(project.id, sid, reviewType);
         } catch (pdfErr) {
           console.warn("Could not auto-trigger PDF download:", pdfErr);
         }
       }
-      const { data } = await evaluationApi.shareStudentResult(project.id, sid, { channel });
+      const { data } = await evaluationApi.shareStudentResult(project.id, sid, {
+        channel,
+        reviewType,
+      });
       if (channel === "whatsapp" && data.whatsAppUrl) {
         window.open(data.whatsAppUrl, "_blank", "noopener,noreferrer");
         toast.success("Student PDF downloaded & WhatsApp opened! Drop PDF into chat to share.");
@@ -291,12 +408,14 @@ export default function EvaluationTab({ project, refetch, user }) {
   };
 
   return (
-    <div className="split-grid">
+    <div>
+      {reviewSelector}
+      <div className="split-grid">
       {/* Mark sheet area */}
       <div className="glass-card" style={{ padding: 24 }}>
         <div className="flex items-center justify-between mb-4" style={{ flexWrap: "wrap", gap: 10 }}>
           <div>
-            <h3 style={{ fontSize: "1.05rem", fontWeight: 700 }}>Evaluation & Mark Sheet</h3>
+            <h3 style={{ fontSize: "1.05rem", fontWeight: 700 }}>{reviewLabel} — Mark Sheet</h3>
             <p style={{ fontSize: "0.78rem", color: "var(--slate-500)" }}>
               {project.subject?.name} · Maximum {maxTotal} Marks
             </p>
@@ -306,15 +425,17 @@ export default function EvaluationTab({ project, refetch, user }) {
             {isPublished && (
               <StatusBadge tone="green" label="Published" size="sm" icon={CheckCircle2} />
             )}
-            <button
-              type="button"
-              className="btn btn-secondary btn-sm"
-              onClick={handleDownloadProjectPdf}
-              title="Download Team Evaluation Report"
-            >
-              <Download size={13} />
-              Team PDF
-            </button>
+            {!isStudent && (
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleDownloadProjectPdf}
+                title="Download Team Evaluation Report"
+              >
+                <Download size={13} />
+                Team PDF
+              </button>
+            )}
           </div>
         </div>
 
@@ -502,14 +623,30 @@ export default function EvaluationTab({ project, refetch, user }) {
                 </div>
               ))}
 
-              {/* Individual feedback */}
+              {/* Individual private feedback */}
               <div style={{ marginTop: 12 }}>
-                <label className="form-label" style={{ fontSize: "0.75rem" }}>Student-Specific Feedback</label>
+                <div className="flex items-center justify-between mb-1">
+                  <label className="form-label" style={{ fontSize: "0.75rem", marginBottom: 0 }}>
+                    Private Faculty Feedback (visible only to this student)
+                  </label>
+                  {canEvaluate && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={savingFeedback}
+                      onClick={handleSavePrivateFeedback}
+                      title="Save or update private comment for this student with audit log"
+                    >
+                      {savingFeedback ? <Loader2 size={12} className="spin" /> : <MessageSquare size={12} />}
+                      Save Private Comment
+                    </button>
+                  )}
+                </div>
                 <textarea
                   className="form-input"
                   rows={2}
-                  disabled={locked}
-                  placeholder="Feedback specifically for this student."
+                  disabled={!canEvaluate}
+                  placeholder="Private feedback specifically for this student (other teammates cannot see this)."
                   value={curStudentData.feedback || ""}
                   onChange={(e) => {
                     const val = e.target.value;
@@ -566,6 +703,8 @@ export default function EvaluationTab({ project, refetch, user }) {
             <PublishButton
               onPublish={() => save(true)}
               busy={publishing}
+              reviewType={reviewType}
+              reviewLabel={reviewLabel}
               total={selectedStudentTotal}
               maxTotal={maxTotal}
             />
@@ -602,15 +741,17 @@ export default function EvaluationTab({ project, refetch, user }) {
                 <Download size={13} />
                 Student PDF
               </button>
-              <button
-                type="button"
-                className="btn btn-secondary btn-sm"
-                onClick={handleDownloadProjectPdf}
-                title="Download complete project report with all team members"
-              >
-                <Download size={13} />
-                Team PDF
-              </button>
+              {!isStudent && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  onClick={handleDownloadProjectPdf}
+                  title="Download complete project report with all team members"
+                >
+                  <Download size={13} />
+                  Team PDF
+                </button>
+              )}
 
               {canEvaluate && (
                 <>
@@ -730,15 +871,16 @@ export default function EvaluationTab({ project, refetch, user }) {
             onClick={() => handleDownloadStudentPdf(user.id)}
           >
             <Download size={14} />
-            Download My Grade Sheet (PDF)
+            Download My {reviewLabel} Sheet (PDF)
           </button>
         )}
       </div>
     </div>
+    </div>
   );
 }
 
-function PublishButton({ onPublish, busy, total, maxTotal }) {
+function PublishButton({ onPublish, busy, reviewType, reviewLabel }) {
   const [confirming, setConfirming] = useState(false);
 
   return (
@@ -750,7 +892,7 @@ function PublishButton({ onPublish, busy, total, maxTotal }) {
         disabled={busy}
       >
         {busy ? <Loader2 size={15} className="spin" /> : <Trophy size={15} />}
-        Publish marks
+        Publish {reviewLabel}
       </button>
 
       <ConfirmationDialog
@@ -761,9 +903,13 @@ function PublishButton({ onPublish, busy, total, maxTotal }) {
           await onPublish();
         }}
         tone="primary"
-        title="Publish final project marks?"
-        message={`Students will be notified via email & in-app, official PDF reports will become available, and the project status will change to COMPLETED.`}
-        confirmLabel="Publish Marks"
+        title={`Publish ${reviewLabel} marks?`}
+        message={
+          reviewType === "FINAL_REVIEW"
+            ? "Students will be notified via email & in-app, official PDF reports will become available, and the project status will change to COMPLETED."
+            : `Students will be notified of their ${reviewLabel} results and PDF reports will become available. Project will remain active for subsequent reviews.`
+        }
+        confirmLabel={`Publish ${reviewLabel}`}
       />
     </>
   );

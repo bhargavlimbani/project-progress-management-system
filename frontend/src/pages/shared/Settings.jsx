@@ -57,6 +57,7 @@ function ProfileSettings() {
     mobile: user?.mobile || user?.faculty?.mobile || user?.mentor?.mobile || "",
     designation: user?.faculty?.designation || "",
     expertise: user?.mentor?.expertise || "",
+    whatsappConsent: Boolean(user?.whatsappConsent),
   });
   const [saving, setSaving] = useState(false);
   const [uploading, setUploading] = useState(false);
@@ -70,6 +71,7 @@ function ProfileSettings() {
       updateUser({
         name: data.name ?? form.name,
         mobile: data.mobile ?? form.mobile,
+        whatsappConsent: data.whatsappConsent ?? form.whatsappConsent,
         ...(data.faculty && { faculty: data.faculty }),
         ...(data.mentor  && { mentor:  data.mentor  }),
       });
@@ -225,6 +227,18 @@ function ProfileSettings() {
               />
             </div>
           )}
+
+          <div className="form-group form-grid-full">
+            <label className="flex items-center gap-2" style={{ cursor: "pointer", fontSize: "0.85rem" }}>
+              <input
+                type="checkbox"
+                checked={Boolean(form.whatsappConsent)}
+                onChange={(e) => setForm((f) => ({ ...f, whatsappConsent: e.target.checked }))}
+                style={{ width: 15, height: 15, accentColor: "var(--purple-500)" }}
+              />
+              I consent to receive optional automated WhatsApp Cloud notifications (when enabled by college)
+            </label>
+          </div>
         </div>
 
         <button type="submit" className="btn btn-primary" style={{ marginTop: 20 }} disabled={saving}>
@@ -526,6 +540,15 @@ function InstitutionalRulesCard() {
   const [settings, setSettings] = useState({
     ATTENDANCE_ENABLED: "false",
     MIN_ATTENDANCE_FOR_IDEA: "75",
+    EMAIL_NOTIFICATIONS_ENABLED: "true",
+    WHATSAPP_MODE: "manual",
+    WHATSAPP_CLOUD_ENABLED: "false",
+    REMINDER_24H_ENABLED: "true",
+    REMINDER_1H_ENABLED: "true",
+    REMINDER_MEETINGS_ENABLED: "true",
+    REMINDER_MILESTONES_ENABLED: "true",
+    REMINDER_WEEKLY_ENABLED: "true",
+    MILESTONE_REMINDER_HOURS: "48",
   });
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
@@ -629,6 +652,65 @@ function InstitutionalRulesCard() {
             </p>
           </div>
         )}
+
+        <div style={{ marginTop: 18, paddingTop: 16, borderTop: "1px solid rgba(255,255,255,0.06)", marginBottom: 16 }}>
+          <h4 style={{ fontSize: "0.9rem", fontWeight: 700, marginBottom: 10 }}>
+            Multi-Channel Notification &amp; Reminder Settings
+          </h4>
+          <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10, fontSize: "0.8125rem" }}>
+            {[
+              { key: "EMAIL_NOTIFICATIONS_ENABLED", label: "Automatic Email Notifications (SMTP)" },
+              { key: "REMINDER_24H_ENABLED", label: "24h Before Review Reminders" },
+              { key: "REMINDER_1H_ENABLED", label: "1h Before Review Reminders" },
+              { key: "REMINDER_MEETINGS_ENABLED", label: "Upcoming Meeting Reminders" },
+              { key: "REMINDER_MILESTONES_ENABLED", label: "Milestone Deadline Reminders" },
+              { key: "REMINDER_WEEKLY_ENABLED", label: "Weekly Progress Reminders" },
+            ].map((item) => (
+              <label key={item.key} className="flex items-center gap-2" style={{ cursor: "pointer" }}>
+                <input
+                  type="checkbox"
+                  checked={settings[item.key] !== "false"}
+                  onChange={(e) =>
+                    setSettings((s) => ({ ...s, [item.key]: e.target.checked ? "true" : "false" }))
+                  }
+                  style={{ width: 15, height: 15, accentColor: "var(--purple-500)" }}
+                />
+                {item.label}
+              </label>
+            ))}
+          </div>
+
+          <div className="form-grid" style={{ marginTop: 12 }}>
+            <div className="form-group">
+              <label className="form-label" style={{ fontSize: "0.75rem" }}>WhatsApp Sharing Mode</label>
+              <select
+                className="form-input"
+                value={settings.WHATSAPP_MODE || "manual"}
+                onChange={(e) =>
+                  setSettings((s) => ({
+                    ...s,
+                    WHATSAPP_MODE: e.target.value,
+                    WHATSAPP_CLOUD_ENABLED: e.target.value === "cloud_api" ? "true" : "false",
+                  }))
+                }
+              >
+                <option value="manual">Manual wa.me Share (Free Default)</option>
+                <option value="cloud_api">WhatsApp Cloud API (Requires Opt-in &amp; Env Keys)</option>
+              </select>
+            </div>
+            <div className="form-group">
+              <label className="form-label" style={{ fontSize: "0.75rem" }}>Milestone Reminder Window (Hours)</label>
+              <input
+                type="number"
+                className="form-input"
+                min={1}
+                max={168}
+                value={settings.MILESTONE_REMINDER_HOURS || "48"}
+                onChange={(e) => setSettings((s) => ({ ...s, MILESTONE_REMINDER_HOURS: e.target.value }))}
+              />
+            </div>
+          </div>
+        </div>
 
         <button type="submit" className="btn btn-primary" disabled={saving}>
           {saving ? <Loader2 size={15} className="spin" /> : <Save size={15} />}

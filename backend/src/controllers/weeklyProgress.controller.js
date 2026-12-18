@@ -1,7 +1,8 @@
 const prisma = require("../config/prisma");
 const { calculateProgress } = require("../services/progress.service");
-const { notifyUser, notifyStudent } = require("../services/notification.service");
+const { dispatchMultiChannel } = require("../services/channelNotification.service");
 const { logActivity } = require("../services/activityLog.service");
+const { SAFE_USER_SELECT, STUDENT_SUMMARY_SELECT } = require("../utils/safeFields");
 
 async function getWeeklyProgress(req, res, next) {
   try {
@@ -12,11 +13,11 @@ async function getWeeklyProgress(req, res, next) {
         milestone: true,
         reviews: {
           include: {
-            mentor: { include: { user: true } },
-            faculty: { include: { user: true } },
+            mentor: { include: { user: { select: SAFE_USER_SELECT } } },
+            faculty: { include: { user: { select: SAFE_USER_SELECT } } },
           },
         },
-        student: true,
+        student: { select: STUDENT_SUMMARY_SELECT },
       },
       orderBy: { weekNumber: "asc" },
     });
@@ -66,7 +67,6 @@ async function submitWeeklyProgress(req, res, next) {
       });
     }
 
-    // Update project's current week
     const project = await prisma.project.findUnique({
       where: { id: projectId },
       include: { mentor: { include: { user: true } }, faculty: { include: { user: true } } },
@@ -78,14 +78,65 @@ async function submitWeeklyProgress(req, res, next) {
       });
     }
 
-    // Notify mentor for review
-    if (project?.mentor) {
-      await notifyUser({
-        userId: project.mentor.userId,
-        type: "GENERAL",
+    const submitEventTs = Date.now();
+    // Notify assigned mentor (or faculty if no mentor assigned)
+    if (project?.mentor?.user) {
+      await dispatchMultiChannel({
+        dedupKey: `progress-submitted-${progress.id}-${submitEventTs}-${project.mentor.userId}`,
+        channels: ["IN_APP", "EMAIL"],
+        recipient: {
+          id: project.mentor.userId,
+          userId: project.mentor.userId,
+          name: project.mentor.user.name,
+          email: project.mentor.user.email,
+          mobile: project.mentor.mobile,
+          role: "MENTOR",
+          whatsappConsent: project.mentor.user.whatsappConsent,
+        },
         title: "Weekly Progress Submitted",
         body: `Week ${weekNumber} progress for "${project.title}" requires your review.`,
         link: "/mentor/weekly-reviews",
+        emailTemplate: "progressEvent",
+        emailData: {
+          projectTitle: project.title,
+          weekNumber,
+          statusLabel: "Submitted",
+          reviewerRole: "Student Update",
+        },
+        metadata: {
+          notificationType: "WEEKLY_PROGRESS_SUBMITTED",
+          projectId,
+          eventId: progress.id,
+        },
+      });
+    } else if (project?.faculty?.user) {
+      await dispatchMultiChannel({
+        dedupKey: `progress-submitted-${progress.id}-${submitEventTs}-${project.faculty.userId}`,
+        channels: ["IN_APP", "EMAIL"],
+        recipient: {
+          id: project.faculty.userId,
+          userId: project.faculty.userId,
+          name: project.faculty.user.name,
+          email: project.faculty.user.email,
+          mobile: project.faculty.mobile,
+          role: "FACULTY",
+          whatsappConsent: project.faculty.user.whatsappConsent,
+        },
+        title: "Weekly Progress Submitted",
+        body: `Week ${weekNumber} progress for "${project.title}" has been submitted.`,
+        link: `/faculty/projects/${projectId}?tab=progress`,
+        emailTemplate: "progressEvent",
+        emailData: {
+          projectTitle: project.title,
+          weekNumber,
+          statusLabel: "Submitted",
+          reviewerRole: "Student Update",
+        },
+        metadata: {
+          notificationType: "WEEKLY_PROGRESS_SUBMITTED",
+          projectId,
+          eventId: progress.id,
+        },
       });
     }
 
@@ -102,7 +153,14 @@ async function reviewProgress(req, res, next) {
 
     const wp = await prisma.weeklyProgress.findUnique({
       where: { id: progressId },
-      include: { project: { include: { members: true, faculty: { include: { user: true } } } } },
+      include: {
+        project: {
+          include: {
+            members: { include: { student: true } },
+            faculty: { include: { user: true } },
+          },
+        },
+      },
     });
     if (!wp) return res.status(404).json({ message: "Weekly progress not found." });
 
@@ -120,33 +178,76 @@ async function reviewProgress(req, res, next) {
       return res.status(403).json({ message: "Only mentors, faculty, and administrators can review progress." });
     }
 
-    await prisma.progressReview.create({ data });
+    const review = await prisma.progressReview.create({ data });
 
-    // Notify students
     const notifType = status === "APPROVED" ? "WEEKLY_PROGRESS_APPROVED" : "WEEKLY_PROGRESS_REJECTED";
+    const statusLabel = status.replace(/_/g, " ");
+    const reviewerLabel = role === "MENTOR" ? "Mentor" : "Faculty";
+
     for (const m of wp.project.members) {
-      await notifyStudent({
-        studentId: m.studentId,
-        type: notifType,
-        title: `Week ${wp.weekNumber} ${role === "MENTOR" ? "Mentor" : "Faculty"} Review`,
-        body: feedback || `Your Week ${wp.weekNumber} submission has been ${status.toLowerCase()}.`,
-        link: `/student/projects/${wp.projectId}`,
+      await dispatchMultiChannel({
+        dedupKey: `progress-review-${review.id}-${m.studentId}`,
+        channels: ["IN_APP", "EMAIL"],
+        recipient: {
+          id: m.student.id,
+          studentId: m.student.id,
+          name: m.student.name,
+          email: m.student.email,
+          mobile: m.student.mobile,
+          whatsappConsent: m.student.whatsappConsent,
+          isStudent: true,
+        },
+        title: `Week ${wp.weekNumber} ${reviewerLabel} Review: ${statusLabel}`,
+        body: feedback || `Your Week ${wp.weekNumber} submission has been ${statusLabel.toLowerCase()}.`,
+        link: `/student/projects/${wp.projectId}?tab=progress`,
+        emailTemplate: "progressEvent",
+        emailData: {
+          projectTitle: wp.project.title,
+          weekNumber: wp.weekNumber,
+          statusLabel,
+          reviewerRole: `${reviewerLabel} Review`,
+        },
+        metadata: {
+          notificationType: notifType,
+          projectId: wp.projectId,
+          eventId: review.id,
+        },
       });
     }
 
-    // If faculty approved, recalculate progress
     if (role === "FACULTY" && status === "APPROVED") {
       await calculateProgress(wp.projectId);
     }
 
     // If mentor approved, notify faculty for verification
-    if (role === "MENTOR" && status === "APPROVED" && wp.project.faculty) {
-      await notifyUser({
-        userId: wp.project.faculty.userId,
-        type: "GENERAL",
+    if (role === "MENTOR" && status === "APPROVED" && wp.project.faculty?.user) {
+      await dispatchMultiChannel({
+        dedupKey: `progress-awaiting-faculty-${review.id}-${wp.project.faculty.userId}`,
+        channels: ["IN_APP", "EMAIL"],
+        recipient: {
+          id: wp.project.faculty.userId,
+          userId: wp.project.faculty.userId,
+          name: wp.project.faculty.user.name,
+          email: wp.project.faculty.user.email,
+          mobile: wp.project.faculty.mobile,
+          role: "FACULTY",
+          whatsappConsent: wp.project.faculty.user.whatsappConsent,
+        },
         title: "Weekly Progress Ready for Verification",
-        body: `Week ${wp.weekNumber} for "${wp.project.title}" has been reviewed by mentor and awaits your verification.`,
-        link: `/faculty/projects/${wp.projectId}`,
+        body: `Week ${wp.weekNumber} for "${wp.project.title}" has been approved by the mentor and awaits your verification.`,
+        link: `/faculty/projects/${wp.projectId}?tab=progress`,
+        emailTemplate: "progressEvent",
+        emailData: {
+          projectTitle: wp.project.title,
+          weekNumber: wp.weekNumber,
+          statusLabel: "Awaiting Faculty Verification",
+          reviewerRole: "Mentor Approved",
+        },
+        metadata: {
+          notificationType: "GENERAL",
+          projectId: wp.projectId,
+          eventId: review.id,
+        },
       });
     }
 
@@ -154,7 +255,6 @@ async function reviewProgress(req, res, next) {
   } catch (err) { next(err); }
 }
 
-// Get pending reviews for mentor/faculty
 async function getPendingReviews(req, res, next) {
   try {
     const { id: userId, role } = req.user;
@@ -163,7 +263,6 @@ async function getPendingReviews(req, res, next) {
     if (role === "MENTOR") {
       const mentor = await prisma.mentor.findUnique({ where: { userId } });
       if (!mentor) return res.status(403).json({ message: "Mentor profile not found." });
-      // All progress in mentor's projects that don't have a mentor review yet
       where = {
         project: { mentorId: mentor.id },
         reviews: { none: { mentorId: mentor.id } },
@@ -171,7 +270,6 @@ async function getPendingReviews(req, res, next) {
     } else if (role === "FACULTY") {
       const faculty = await prisma.faculty.findUnique({ where: { userId } });
       if (!faculty) return res.status(403).json({ message: "Faculty profile not found." });
-      // All progress in faculty's projects that have mentor approval but no faculty review
       where = {
         project: { facultyId: faculty.id },
         reviews: {
@@ -184,10 +282,10 @@ async function getPendingReviews(req, res, next) {
     const pending = await prisma.weeklyProgress.findMany({
       where,
       include: {
-        project: { include: { subject: true, members: { include: { student: true } } } },
+        project: { include: { subject: true, members: { include: { student: { select: STUDENT_SUMMARY_SELECT } } } } },
         milestone: true,
-        reviews: { include: { mentor: { include: { user: true } } } },
-        student: true,
+        reviews: { include: { mentor: { include: { user: { select: SAFE_USER_SELECT } } } } },
+        student: { select: STUDENT_SUMMARY_SELECT },
       },
       orderBy: { submittedAt: "asc" },
     });

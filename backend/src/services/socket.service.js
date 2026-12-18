@@ -3,6 +3,8 @@ const jwt = require("jsonwebtoken");
 const prisma = require("./../config/prisma");
 const { env } = require("../config/env");
 
+let ioInstance = null;
+
 /**
  * Socket.IO with the same auth model as the REST API.
  *
@@ -18,6 +20,7 @@ function initSocket(server) {
       credentials: true,
     },
   });
+  ioInstance = io;
 
   // ── Handshake auth ───────────────────────────────────────────────────────
   io.use((socket, next) => {
@@ -96,9 +99,16 @@ function initSocket(server) {
   return io;
 }
 
-/** Push a notification to one user's personal channel. */
-function emitToUser(io, userId, event, payload) {
-  io?.to(`user:${userId}`).emit(event, payload);
+/** Return the active Socket.IO server instance (or null in standalone/test runs). */
+function getIo() {
+  return ioInstance;
 }
 
-module.exports = { initSocket, emitToUser };
+/** Push a notification to one user's personal channel. */
+function emitToUser(io, userId, event, payload) {
+  const targetIo = io || ioInstance;
+  if (!targetIo || !userId) return;
+  targetIo.to(`user:${userId}`).emit(event, payload);
+}
+
+module.exports = { initSocket, getIo, emitToUser };

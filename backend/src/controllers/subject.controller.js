@@ -1,4 +1,6 @@
 const prisma = require("../config/prisma");
+const { SAFE_USER_SELECT } = require("../utils/safeFields");
+const { getCriteria, upsertCriteria } = require("./evaluation.controller");
 
 async function getSubjects(req, res, next) {
   try {
@@ -14,7 +16,7 @@ async function getSubjects(req, res, next) {
       include: {
         semester: true,
         academicYear: true,
-        faculty: { include: { faculty: { include: { user: true } } } },
+        faculty: { include: { faculty: { include: { user: { select: SAFE_USER_SELECT } } } } },
         _count: { select: { projects: true } },
       },
     });
@@ -29,7 +31,7 @@ async function getSubjectById(req, res, next) {
       include: {
         semester: true,
         academicYear: true,
-        faculty: { include: { faculty: { include: { user: true } } } },
+        faculty: { include: { faculty: { include: { user: { select: SAFE_USER_SELECT } } } } },
         evaluationCriteria: true,
         milestoneTemplates: { orderBy: { weekNumber: "asc" } },
         _count: { select: { projects: true } },
@@ -94,7 +96,7 @@ async function updateSubject(req, res, next) {
 
     const updated = await prisma.subject.findUnique({
       where: { id },
-      include: { semester: true, academicYear: true, faculty: { include: { faculty: { include: { user: true } } } } },
+      include: { semester: true, academicYear: true, faculty: { include: { faculty: { include: { user: { select: SAFE_USER_SELECT } } } } } },
     });
     res.json(updated);
   } catch (err) { next(err); }
@@ -107,34 +109,9 @@ async function deleteSubject(req, res, next) {
   } catch (err) { next(err); }
 }
 
-// Evaluation criteria management
-async function getEvaluationCriteria(req, res, next) {
-  try {
-    const { subjectId } = req.params;
-    const criteria = await prisma.evaluationCriteria.findMany({
-      where: { subjectId },
-      orderBy: { name: "asc" },
-    });
-    res.json(criteria);
-  } catch (err) { next(err); }
-}
-
-async function upsertEvaluationCriteria(req, res, next) {
-  try {
-    const { subjectId } = req.params;
-    const { criteria } = req.body; // array of { name, description, maxMarks }
-    if (!Array.isArray(criteria)) return res.status(400).json({ message: "Criteria must be an array." });
-
-    await prisma.$transaction(async (tx) => {
-      await tx.evaluationCriteria.deleteMany({ where: { subjectId } });
-      await tx.evaluationCriteria.createMany({
-        data: criteria.map((c) => ({ subjectId, name: c.name, description: c.description, maxMarks: parseFloat(c.maxMarks) || 0 })),
-      });
-    });
-    const result = await prisma.evaluationCriteria.findMany({ where: { subjectId } });
-    res.json(result);
-  } catch (err) { next(err); }
-}
+// Evaluation criteria management (delegates to review-wise evaluation controller)
+const getEvaluationCriteria = getCriteria;
+const upsertEvaluationCriteria = upsertCriteria;
 
 // Milestone templates
 async function getMilestoneTemplates(req, res, next) {
