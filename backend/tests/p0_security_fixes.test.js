@@ -32,6 +32,7 @@ test("Security: STUDENT_SUMMARY_SELECT strictly excludes passwordHash and activa
   assert.equal(STUDENT_SUMMARY_SELECT.passwordHash, undefined, "passwordHash must not exist in STUDENT_SUMMARY_SELECT");
   assert.equal(STUDENT_SUMMARY_SELECT.activationToken, undefined, "activationToken must not exist in STUDENT_SUMMARY_SELECT");
   assert.equal(STUDENT_SUMMARY_SELECT.enrollmentNumber, true);
+  assert.equal(STUDENT_SUMMARY_SELECT.mobile, true);
 });
 
 test("Regression: getStudentProjects query uses safe field selectors to prevent secret leakage", async () => {

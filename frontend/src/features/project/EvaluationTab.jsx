@@ -213,14 +213,73 @@ export default function EvaluationTab({ project, refetch, user }) {
     evaluationApi.downloadProjectPdf(project.id);
   };
 
+  const handleShareTeamResult = async () => {
+    setSharing("team-whatsapp");
+    try {
+      // 1. Download official full Project Evaluation PDF
+      try {
+        await evaluationApi.downloadProjectPdf(project.id);
+      } catch (pdfErr) {
+        console.warn("Could not download project PDF:", pdfErr);
+      }
+
+      // 2. Build Team WhatsApp message with scores of all members
+      const members = project.members || [];
+      const studentScores = members
+        .map((m, idx) => {
+          const se =
+            sheet.evaluation?.studentEvaluations?.find((s) => s.studentId === m.studentId) ||
+            studentEvals[m.studentId];
+          return `${idx + 1}. *${m.student.name}* (${m.student.enrollmentNumber || ""}): ${se?.totalMarks ?? 0} marks (${se?.percentage ?? 0}%, Grade: ${se?.grade || "—"})`;
+        })
+        .join("\n");
+
+      const shareText =
+        `🎓 *Official Team Evaluation & Final Marks Report*\n\n` +
+        `*Project:* ${project.title}\n` +
+        `*Subject:* ${project.subject?.name || "Academic Project"}\n\n` +
+        `*Team Assessment Summary:*\n${studentScores}\n\n` +
+        `*Faculty Remarks:* ${sheet.evaluation?.facultyRemarks || facultyRemarks || "Completed successfully."}\n\n` +
+        `📎 _Official Team Evaluation PDF has been downloaded to attach._`;
+
+      // 3. Find Team Lead phone or first available phone
+      const lead = members.find((m) => m.isLead) || members[0];
+      const phone = lead?.student?.mobile;
+      const cleanPhone = phone
+        ? String(phone).replace(/\D/g, "").length === 10
+          ? "91" + String(phone).replace(/\D/g, "")
+          : String(phone).replace(/\D/g, "")
+        : "";
+
+      const url = cleanPhone
+        ? `https://wa.me/${cleanPhone}?text=${encodeURIComponent(shareText)}`
+        : `https://wa.me/?text=${encodeURIComponent(shareText)}`;
+
+      window.open(url, "_blank", "noopener,noreferrer");
+      toast.success("Team Evaluation PDF downloaded & WhatsApp opened! Drop PDF into chat to share.");
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
+    } finally {
+      setSharing(null);
+    }
+  };
+
   const handleShareResult = async (channel, studentId) => {
     const sid = studentId || activeStudentId;
     setSharing(channel);
     try {
+      if (channel === "whatsapp") {
+        // Automatically download student's official evaluation PDF for attaching in WhatsApp
+        try {
+          await evaluationApi.downloadStudentPdf(project.id, sid);
+        } catch (pdfErr) {
+          console.warn("Could not auto-trigger PDF download:", pdfErr);
+        }
+      }
       const { data } = await evaluationApi.shareStudentResult(project.id, sid, { channel });
       if (channel === "whatsapp" && data.whatsAppUrl) {
         window.open(data.whatsAppUrl, "_blank", "noopener,noreferrer");
-        toast.success("WhatsApp link opened!");
+        toast.success("Student PDF downloaded & WhatsApp opened! Drop PDF into chat to share.");
       } else {
         toast.success("Result shared via email successfully.");
       }
@@ -533,14 +592,24 @@ export default function EvaluationTab({ project, refetch, user }) {
               Published on {formatDateTime(sheet.evaluation?.publishedAt || sheet.evaluation?.completedAt)} — Final marks.
             </div>
 
-            <div className="flex gap-2">
+            <div className="flex gap-2" style={{ flexWrap: "wrap" }}>
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
                 onClick={() => handleDownloadStudentPdf(activeStudentId)}
+                title="Download this student's individual grade card PDF"
               >
                 <Download size={13} />
                 Student PDF
+              </button>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={handleDownloadProjectPdf}
+                title="Download complete project report with all team members"
+              >
+                <Download size={13} />
+                Team PDF
               </button>
 
               {canEvaluate && (
@@ -550,7 +619,7 @@ export default function EvaluationTab({ project, refetch, user }) {
                     className="btn btn-secondary btn-sm"
                     disabled={sharing !== null}
                     onClick={() => handleShareResult("email")}
-                    title="Email Result to Student"
+                    title="Email Result to Selected Student"
                   >
                     <Mail size={13} />
                     Email
@@ -560,17 +629,32 @@ export default function EvaluationTab({ project, refetch, user }) {
                     className="btn btn-secondary btn-sm"
                     disabled={sharing !== null}
                     onClick={() => handleShareResult("whatsapp")}
-                    title="Share via WhatsApp"
-                    style={{ borderColor: "rgba(34,197,94,0.4)", color: "#4ade80" }}
+                    title="Share this student's result & download their PDF"
+                    style={{ borderColor: "rgba(34,197,94,0.4)", color: "#4ade80", fontWeight: 600 }}
                   >
                     <Share2 size={13} />
-                    WhatsApp
+                    Share Student on WhatsApp
                   </button>
+                  {project.members?.length > 1 && (
+                    <button
+                      type="button"
+                      className="btn btn-secondary btn-sm"
+                      disabled={sharing !== null}
+                      onClick={handleShareTeamResult}
+                      title="Share entire team's evaluation summary & download Team PDF"
+                      style={{ borderColor: "rgba(59,130,246,0.4)", color: "#60a5fa", fontWeight: 600 }}
+                    >
+                      <Share2 size={13} />
+                      Share Team on WhatsApp
+                    </button>
+                  )}
                 </>
               )}
             </div>
           </div>
         )}
+
+
       </div>
 
       {/* Result summary card */}
