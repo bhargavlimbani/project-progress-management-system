@@ -1,12 +1,18 @@
 const prisma = require("../config/prisma");
+const { getAccessibleProject } = require("../services/access.service");
+const { calculateProgress } = require("../services/progress.service");
+const { SAFE_USER_SELECT } = require("../utils/safeFields");
 
 async function getMilestones(req, res, next) {
   try {
     const { projectId } = req.params;
+    const accessible = await getAccessibleProject(req.user, projectId);
+    if (!accessible) return res.status(404).json({ message: "Project not found or not accessible." });
+
     const milestones = await prisma.milestone.findMany({
       where: { projectId },
       orderBy: { weekNumber: "asc" },
-      include: { faculty: { include: { user: true } } },
+      include: { faculty: { include: { user: { select: SAFE_USER_SELECT } } } },
     });
     res.json(milestones);
   } catch (err) { next(err); }
@@ -16,9 +22,20 @@ async function createMilestone(req, res, next) {
   try {
     const { projectId } = req.params;
     const { weekNumber, title, description, weight, requiredEvidence, startDate, endDate, isRequired } = req.body;
-    const { id: userId } = req.user;
+    const { id: userId, role } = req.user;
 
     if (!weekNumber || !title) return res.status(400).json({ message: "Week number and title required." });
+    if (role !== "ADMIN" && role !== "FACULTY") {
+      return res.status(403).json({ message: "Only faculty and administrators can create milestones." });
+    }
+
+    const project = await prisma.project.findUnique({ where: { id: projectId }, select: { id: true } });
+    if (!project) return res.status(404).json({ message: "Project not found." });
+
+    const accessible = await getAccessibleProject(req.user, projectId);
+    if (!accessible) {
+      return res.status(403).json({ message: "You are not authorized to manage milestones for this project." });
+    }
 
     const faculty = await prisma.faculty.findUnique({ where: { userId } });
 
@@ -34,6 +51,7 @@ async function createMilestone(req, res, next) {
         endDate: endDate ? new Date(endDate) : null,
       },
     });
+    await calculateProgress(projectId);
     res.status(201).json(milestone);
   } catch (err) { next(err); }
 }
@@ -42,26 +60,62 @@ async function updateMilestone(req, res, next) {
   try {
     const { id } = req.params;
     const { title, description, weight, requiredEvidence, startDate, endDate, status, isRequired } = req.body;
+    const { role } = req.user;
+
+    if (!["ADMIN", "FACULTY", "MENTOR"].includes(role)) {
+      return res.status(403).json({ message: "You are not authorized to update milestones." });
+    }
+
+    const existing = await prisma.milestone.findUnique({ where: { id } });
+    if (!existing) return res.status(404).json({ message: "Milestone not found." });
+
+    const accessible = await getAccessibleProject(req.user, existing.projectId);
+    if (!accessible) {
+      return res.status(403).json({ message: "You are not authorized to modify milestones for this project." });
+    }
+
+    // Mentors may only mark status updates (e.g. approve/reject completion), not alter plan weights/dates
+    const mentorStatusOnly = role === "MENTOR";
+
     const milestone = await prisma.milestone.update({
       where: { id },
-      data: {
-        ...(title && { title }),
-        ...(description !== undefined && { description }),
-        ...(weight !== undefined && { weight: parseFloat(weight) }),
-        ...(requiredEvidence !== undefined && { requiredEvidence }),
-        ...(startDate && { startDate: new Date(startDate) }),
-        ...(endDate && { endDate: new Date(endDate) }),
-        ...(status && { status, completedAt: status === "APPROVED" ? new Date() : null }),
-        ...(isRequired !== undefined && { isRequired }),
-      },
+      data: mentorStatusOnly
+        ? {
+            ...(status && { status, completedAt: status === "APPROVED" ? new Date() : null }),
+          }
+        : {
+            ...(title && { title }),
+            ...(description !== undefined && { description }),
+            ...(weight !== undefined && { weight: parseFloat(weight) }),
+            ...(requiredEvidence !== undefined && { requiredEvidence }),
+            ...(startDate !== undefined && { startDate: startDate ? new Date(startDate) : null }),
+            ...(endDate !== undefined && { endDate: endDate ? new Date(endDate) : null }),
+            ...(status && { status, completedAt: status === "APPROVED" ? new Date() : null }),
+            ...(isRequired !== undefined && { isRequired }),
+          },
     });
+    await calculateProgress(existing.projectId);
     res.json(milestone);
   } catch (err) { next(err); }
 }
 
 async function deleteMilestone(req, res, next) {
   try {
-    await prisma.milestone.delete({ where: { id: req.params.id } });
+    const { role } = req.user;
+    if (role !== "ADMIN" && role !== "FACULTY") {
+      return res.status(403).json({ message: "Only faculty and administrators can delete milestones." });
+    }
+
+    const existing = await prisma.milestone.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ message: "Milestone not found." });
+
+    const accessible = await getAccessibleProject(req.user, existing.projectId);
+    if (!accessible) {
+      return res.status(403).json({ message: "You are not authorized to delete milestones for this project." });
+    }
+
+    await prisma.milestone.delete({ where: { id: existing.id } });
+    await calculateProgress(existing.projectId);
     res.json({ message: "Milestone deleted." });
   } catch (err) { next(err); }
 }
@@ -70,11 +124,20 @@ async function deleteMilestone(req, res, next) {
 async function createFromTemplate(req, res, next) {
   try {
     const { projectId } = req.params;
+    if (req.user.role !== "ADMIN" && req.user.role !== "FACULTY") {
+      return res.status(403).json({ message: "Only faculty and administrators can generate project timelines." });
+    }
+
     const project = await prisma.project.findUnique({
       where: { id: projectId },
       include: { subject: { include: { milestoneTemplates: { orderBy: { weekNumber: "asc" } } } } },
     });
     if (!project) return res.status(404).json({ message: "Project not found." });
+
+    const accessible = await getAccessibleProject(req.user, projectId);
+    if (!accessible) {
+      return res.status(403).json({ message: "You are not authorized to manage this project's timeline." });
+    }
 
     let templates = project.subject.milestoneTemplates;
     if (!templates.length) {
@@ -153,6 +216,7 @@ async function createFromTemplate(req, res, next) {
       }),
     });
 
+    await calculateProgress(projectId);
     const milestones = await prisma.milestone.findMany({ where: { projectId }, orderBy: { weekNumber: "asc" } });
     res.json(milestones);
   } catch (err) { next(err); }

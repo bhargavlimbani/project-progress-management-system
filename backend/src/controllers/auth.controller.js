@@ -154,6 +154,7 @@ async function getMe(req, res, next) {
         include: { academicYear: true, semester: true },
       });
       if (!student) return res.status(404).json({ message: "Student not found." });
+      if (!student.isActive) return res.status(403).json({ message: "Your account has been deactivated." });
       return res.json({
         id: student.id,
         name: student.name,
@@ -175,6 +176,7 @@ async function getMe(req, res, next) {
       },
     });
     if (!user) return res.status(404).json({ message: "User not found." });
+    if (!user.isActive) return res.status(403).json({ message: "Your account has been deactivated." });
     res.json({
       id: user.id,
       name: user.name,

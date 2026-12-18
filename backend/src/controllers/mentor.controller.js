@@ -96,7 +96,7 @@ async function updateMentor(req, res, next) {
 
     const updated = await prisma.mentor.findUnique({
       where: { id },
-      include: { user: true, domains: { include: { domain: true } } },
+      include: { user: { select: SAFE_USER_SELECT }, domains: { include: { domain: true } } },
     });
     res.json(updated);
   } catch (err) { next(err); }

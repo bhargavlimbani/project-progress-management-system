@@ -61,6 +61,7 @@ export default function ProjectsList() {
       ...(filters.domainId && { domainId: filters.domainId }),
       ...(filters.mentorId && { mentorId: filters.mentorId }),
       ...(filters.status && { status: filters.status }),
+      ...(filters.minProgress !== "" && { minProgress: filters.minProgress }),
     }),
     [page, limit, search, filters]
   );
@@ -88,12 +89,8 @@ export default function ProjectsList() {
     return allSubs;
   }, [meta?.subjects, data?.projects, isFaculty, user]);
 
-  // Progress is a client-side filter — the API doesn't range-query on it.
-  const projects = useMemo(() => {
-    const rows = data?.projects || [];
-    if (!filters.minProgress) return rows;
-    return rows.filter((p) => (p.progress || 0) >= Number(filters.minProgress));
-  }, [data, filters.minProgress]);
+  // Progress is filtered server-side before pagination so page counts stay accurate.
+  const projects = data?.projects || [];
 
   // Count projects per subject for badges
   const subjectProjectCounts = useMemo(() => {

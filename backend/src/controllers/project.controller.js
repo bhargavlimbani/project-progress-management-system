@@ -38,13 +38,19 @@ const PROJECT_INCLUDE = {
 async function getProjects(req, res, next) {
   try {
     const { role, id: userId } = req.user;
-    const { subjectId, facultyId, mentorId, domainId, status, academicYearId, search, page = 1, limit = 20 } = req.query;
+    const { subjectId, facultyId, mentorId, domainId, status, academicYearId, minProgress, search, page = 1, limit = 20 } = req.query;
 
     const where = {};
     if (subjectId) where.subjectId = subjectId;
     if (domainId) where.domainId = domainId;
     if (status) where.status = status;
     if (academicYearId) where.academicYearId = academicYearId;
+    if (minProgress !== undefined && minProgress !== "") {
+      const parsedMin = Number(minProgress);
+      if (Number.isFinite(parsedMin) && parsedMin > 0) {
+        where.progress = { gte: parsedMin };
+      }
+    }
 
     // Role-based filtering: Admin sees all, faculty strictly sees assigned projects
     if (role === "FACULTY") {

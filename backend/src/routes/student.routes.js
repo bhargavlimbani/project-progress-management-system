@@ -3,7 +3,7 @@ const { authenticate, authorize } = require("../middleware/auth.middleware");
 const { validate } = require("../middleware/validate.middleware");
 const schemas = require("../validators");
 const {
-  getStudents, getStudentById, createStudent, updateStudent, deleteStudent,
+  getStudents, getStudentById, createStudent, updateStudent, setStudentActive, deleteStudent,
   resetStudentPassword, activateStudentAccount, exportStudents, searchPeers,
 } = require("../controllers/student.controller");
 
@@ -26,6 +26,7 @@ router.post("/", authorize("ADMIN"), validate(schemas.student), createStudent);
 // Same field rules as create — otherwise an update could set a malformed
 // email or a 5-digit mobile that POST would have rejected.
 router.put("/:id", authorize("ADMIN"), validate(schemas.studentUpdate), updateStudent);
+router.patch("/:id/status", authorize("ADMIN"), setStudentActive);
 router.delete("/:id", authorize("ADMIN"), deleteStudent);
 router.post("/:id/reset-password", authorize("ADMIN"), resetStudentPassword);
 

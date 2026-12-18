@@ -5,6 +5,17 @@ const { sendMail, sendTemplate } = require("./email.service");
 const { notifyUser, notifyStudent } = require("./notification.service");
 
 const RETRY_BACKOFF_MINUTES = [5, 15, 45];
+const STALE_QUEUED_MINUTES = 5;
+const CANCELLED_PREFIX = "[CANCELLED]";
+
+function isCancelledError(errorText) {
+  return typeof errorText === "string" && errorText.startsWith(CANCELLED_PREFIX);
+}
+
+function formatCancelledError(reason = "Cancelled or rescheduled") {
+  const clean = String(reason || "Cancelled or rescheduled").trim();
+  return clean.startsWith(CANCELLED_PREFIX) ? clean : `${CANCELLED_PREFIX} ${clean}`;
+}
 
 /**
  * Clean phone number to digits only (with country code, e.g. 919876543210).
@@ -264,6 +275,10 @@ async function attemptSingleChannel({
   metadata = {},
   runtimeConfig,
 }) {
+  if (recipient?.isActive === false) {
+    return { status: "SKIPPED", error: "Recipient account is inactive", nonRetryable: true };
+  }
+
   if (channel === "IN_APP") {
     let created = null;
     if (recipient.isStudent || recipient.studentId) {
@@ -368,8 +383,166 @@ async function attemptSingleChannel({
 }
 
 /**
- * Dispatch notification through multiple channels with deduplication, QUEUED lifecycle,
- * delivery confirmation, and bounded retry metadata.
+ * Recover stale QUEUED delivery records left behind by crashed or timed-out workers.
+ */
+async function recoverStaleQueuedDeliveries({ staleMinutes = STALE_QUEUED_MINUTES, limit = 100 } = {}) {
+  const cutoff = new Date(Date.now() - staleMinutes * 60 * 1000);
+  const staleRows = await prisma.notificationDelivery.findMany({
+    where: {
+      status: "QUEUED",
+      updatedAt: { lte: cutoff },
+    },
+    orderBy: { updatedAt: "asc" },
+    take: limit,
+  });
+
+  let recovered = 0;
+  let exhausted = 0;
+
+  for (const row of staleRows) {
+    const nextAttempts = (row.attempts || 0) + 1;
+    const maxRetries = row.maxRetries || 3;
+    const limitReached = nextAttempts >= maxRetries;
+
+    const claimed = await prisma.notificationDelivery.updateMany({
+      where: {
+        id: row.id,
+        status: "QUEUED",
+        updatedAt: { lte: cutoff },
+      },
+      data: {
+        status: "FAILED",
+        attempts: nextAttempts,
+        lastAttemptAt: new Date(),
+        error: limitReached
+          ? "Recovered from stale QUEUED state (max retries reached)"
+          : "Recovered from stale QUEUED state",
+        nextRetryAt: limitReached ? null : nextRetryDate(nextAttempts),
+      },
+    });
+
+    if (claimed.count > 0) {
+      recovered += 1;
+      if (limitReached) exhausted += 1;
+    }
+  }
+
+  return { scanned: staleRows.length, recovered, exhausted };
+}
+
+/**
+ * Atomically claim a notification delivery slot by unique dedupKey.
+ * Only one concurrent worker can win `create` or transition a non-SENT/non-cancelled row to `QUEUED`.
+ */
+async function claimDeliverySlot({ channelDedupKey, createData, updateData, staleMinutes = STALE_QUEUED_MINUTES }) {
+  try {
+    const created = await prisma.notificationDelivery.create({
+      data: {
+        ...createData,
+        status: "QUEUED",
+      },
+    });
+    return { claimed: true, record: created };
+  } catch (err) {
+    const isUniqueConflict =
+      err?.code === "P2002" ||
+      /unique constraint/i.test(err?.message || "");
+    if (!isUniqueConflict) throw err;
+  }
+
+  // If an old worker crashed while holding QUEUED, recover it before attempting claim.
+  const staleCutoff = new Date(Date.now() - staleMinutes * 60 * 1000);
+  await prisma.notificationDelivery.updateMany({
+    where: {
+      dedupKey: channelDedupKey,
+      status: "QUEUED",
+      updatedAt: { lte: staleCutoff },
+    },
+    data: {
+      status: "FAILED",
+      error: "Recovered from stale QUEUED state",
+      nextRetryAt: new Date(),
+    },
+  });
+
+  const existing = await prisma.notificationDelivery.findUnique({
+    where: { dedupKey: channelDedupKey },
+  });
+  if (!existing) {
+    return { claimed: false, reason: "Delivery record unavailable" };
+  }
+  if (existing.status === "SENT") {
+    return { claimed: false, reason: "Already delivered (dedup)" };
+  }
+  if (existing.status === "QUEUED") {
+    return { claimed: false, reason: "Already claimed/in-progress by another worker (dedup)" };
+  }
+  if (existing.status === "SKIPPED" && isCancelledError(existing.error)) {
+    return { claimed: false, reason: existing.error || "Cancelled reminder cannot be dispatched" };
+  }
+
+  const claimed = await prisma.notificationDelivery.updateMany({
+    where: {
+      dedupKey: channelDedupKey,
+      status: { in: ["FAILED", "PENDING", "SKIPPED"] },
+      OR: [{ error: null }, { NOT: { error: { startsWith: CANCELLED_PREFIX } } }],
+    },
+    data: {
+      status: "QUEUED",
+      ...updateData,
+    },
+  });
+
+  if (claimed.count === 0) {
+    return { claimed: false, reason: "Concurrent dispatch already claimed this delivery" };
+  }
+
+  const refreshed = await prisma.notificationDelivery.findUnique({
+    where: { dedupKey: channelDedupKey },
+  });
+  return { claimed: true, record: refreshed || existing };
+}
+
+/**
+ * Verify whether a reminder's underlying event has since been cancelled or rescheduled.
+ */
+async function checkReminderStillValid(delivery) {
+  if (!delivery?.eventId) return { valid: true };
+
+  if (delivery.notificationType === "MEETING_REMINDER") {
+    const meeting = await prisma.meeting.findUnique({
+      where: { id: String(delivery.eventId) },
+      select: { id: true, status: true, scheduledAt: true },
+    });
+    if (!meeting || meeting.status === "CANCELLED") {
+      return { valid: false, reason: formatCancelledError("Meeting cancelled") };
+    }
+    const ts = meeting.scheduledAt ? new Date(meeting.scheduledAt).getTime() : null;
+    if (ts && !String(delivery.dedupKey || "").includes(String(ts))) {
+      return { valid: false, reason: formatCancelledError("Meeting rescheduled") };
+    }
+  }
+
+  if (delivery.notificationType === "PRESENTATION_REMINDER") {
+    const pres = await prisma.presentation.findUnique({
+      where: { id: String(delivery.eventId) },
+      select: { id: true, scheduledAt: true },
+    });
+    if (!pres) {
+      return { valid: false, reason: formatCancelledError("Presentation cancelled") };
+    }
+    const ts = pres.scheduledAt ? new Date(pres.scheduledAt).getTime() : null;
+    if (ts && !String(delivery.dedupKey || "").includes(String(ts))) {
+      return { valid: false, reason: formatCancelledError("Presentation rescheduled") };
+    }
+  }
+
+  return { valid: true };
+}
+
+/**
+ * Dispatch notification through multiple channels with atomic DB claim deduplication,
+ * QUEUED lifecycle, delivery confirmation, and bounded retry metadata.
  */
 async function dispatchMultiChannel({
   dedupKey,
@@ -396,16 +569,6 @@ async function dispatchMultiChannel({
   for (const channel of channels) {
     const channelDedupKey = buildDeliveryKey({ dedupKey, channel, reviewType, eventId });
 
-    // 1. Deduplication check
-    const existing = await prisma.notificationDelivery.findUnique({
-      where: { dedupKey: channelDedupKey },
-    });
-
-    if (existing && existing.status === "SENT") {
-      results[channel] = { skipped: true, reason: "Already delivered (dedup)" };
-      continue;
-    }
-
     const recipientContact =
       channel === "EMAIL"
         ? recipient.email || recipient.name || recipientId || "unknown"
@@ -423,10 +586,10 @@ async function dispatchMultiChannel({
     };
 
     try {
-      // 2. Record QUEUED state before attempting external provider
-      const queuedRecord = await prisma.notificationDelivery.upsert({
-        where: { dedupKey: channelDedupKey },
-        create: {
+      // 1. Atomically claim slot in QUEUED state before attempting external provider
+      const claim = await claimDeliverySlot({
+        channelDedupKey,
+        createData: {
           dedupKey: channelDedupKey,
           channel,
           recipient: recipientContact,
@@ -437,16 +600,14 @@ async function dispatchMultiChannel({
           eventId: eventId ? String(eventId) : null,
           projectId,
           reviewType,
-          status: "QUEUED",
           title,
           body,
           link: link || null,
-          attempts: existing?.attempts || 0,
+          attempts: 0,
           maxRetries: 3,
           metadata: persistedMetadata,
         },
-        update: {
-          status: "QUEUED",
+        updateData: {
           title,
           body,
           link: link || null,
@@ -454,7 +615,13 @@ async function dispatchMultiChannel({
         },
       });
 
-      // 3. Execute delivery
+      if (!claim.claimed) {
+        results[channel] = { skipped: true, reason: claim.reason };
+        continue;
+      }
+      const queuedRecord = claim.record;
+
+      // 2. Execute delivery
       const outcome = await attemptSingleChannel({
         channel,
         recipient,
@@ -473,33 +640,9 @@ async function dispatchMultiChannel({
       const shouldScheduleRetry =
         outcome.status === "FAILED" && nextAttempts < (queuedRecord?.maxRetries || 3);
 
-      await prisma.notificationDelivery.upsert({
+      await prisma.notificationDelivery.update({
         where: { dedupKey: channelDedupKey },
-        create: {
-          dedupKey: channelDedupKey,
-          channel,
-          recipient: recipientContact,
-          recipientId,
-          recipientName: recipient.name || null,
-          recipientRole,
-          notificationType,
-          eventId: eventId ? String(eventId) : null,
-          projectId,
-          reviewType,
-          status: outcome.status,
-          title,
-          body,
-          link: link || null,
-          error: outcome.error || null,
-          attempts: nextAttempts,
-          maxRetries: 3,
-          lastAttemptAt: new Date(),
-          nextRetryAt: shouldScheduleRetry ? nextRetryDate(nextAttempts) : null,
-          providerMessageId: outcome.providerMessageId || null,
-          metadata: { ...persistedMetadata, ...(outcome.extraMetadata || {}) },
-          sentAt: outcome.status === "SENT" ? new Date() : null,
-        },
-        update: {
+        data: {
           status: outcome.status,
           error: outcome.error || null,
           attempts: nextAttempts,
@@ -521,31 +664,9 @@ async function dispatchMultiChannel({
       results[channel] = { status: "FAILED", error: err.message };
 
       await prisma.notificationDelivery
-        .upsert({
+        .updateMany({
           where: { dedupKey: channelDedupKey },
-          create: {
-            dedupKey: channelDedupKey,
-            channel,
-            recipient: recipientContact,
-            recipientId,
-            recipientName: recipient.name || null,
-            recipientRole,
-            notificationType,
-            eventId: eventId ? String(eventId) : null,
-            projectId,
-            reviewType,
-            status: "FAILED",
-            title,
-            body,
-            link: link || null,
-            error: err.message,
-            attempts: 1,
-            maxRetries: 3,
-            lastAttemptAt: new Date(),
-            nextRetryAt: nextRetryDate(1),
-            metadata: persistedMetadata,
-          },
-          update: {
+          data: {
             status: "FAILED",
             error: err.message,
             lastAttemptAt: new Date(),
@@ -560,7 +681,8 @@ async function dispatchMultiChannel({
 }
 
 /**
- * Retry a failed or skipped delivery record (bounded by maxRetries unless admin forces resend).
+ * Retry a failed or skipped delivery record (bounded by maxRetries, backoff,
+ * cancelled-reminder checks, current consent, and active account status).
  */
 async function retryDelivery(deliveryId, { force = false, actorUserId = null } = {}) {
   const delivery = await prisma.notificationDelivery.findUnique({ where: { id: deliveryId } });
@@ -572,6 +694,37 @@ async function retryDelivery(deliveryId, { force = false, actorUserId = null } =
     return { skipped: true, reason: "Message already delivered (duplicate prevented)", delivery };
   }
 
+  if (delivery.status === "QUEUED" && !force) {
+    return { skipped: true, reason: "Delivery currently in progress", delivery };
+  }
+
+  if (isCancelledError(delivery.error) || (delivery.status === "SKIPPED" && /cancel|reschedul/i.test(delivery.error || ""))) {
+    return {
+      cancelled: true,
+      skipped: true,
+      reason: delivery.error || "Cancelled or outdated reminder cannot be resent",
+      delivery,
+    };
+  }
+
+  const reminderValidity = await checkReminderStillValid(delivery);
+  if (!reminderValidity.valid) {
+    const cancelled = await prisma.notificationDelivery.update({
+      where: { id: delivery.id },
+      data: {
+        status: "SKIPPED",
+        error: reminderValidity.reason,
+        nextRetryAt: null,
+      },
+    });
+    return {
+      cancelled: true,
+      skipped: true,
+      reason: reminderValidity.reason,
+      delivery: cancelled,
+    };
+  }
+
   if (!force && (delivery.attempts || 0) >= (delivery.maxRetries || 3)) {
     return {
       limitReached: true,
@@ -580,10 +733,29 @@ async function retryDelivery(deliveryId, { force = false, actorUserId = null } =
     };
   }
 
+  if (!force && delivery.nextRetryAt && new Date(delivery.nextRetryAt) > new Date()) {
+    return {
+      backoffActive: true,
+      skipped: true,
+      reason: `Retry backoff active until ${new Date(delivery.nextRetryAt).toISOString()}`,
+      delivery,
+    };
+  }
+
+  const claim = await prisma.notificationDelivery.updateMany({
+    where: force
+      ? { id: delivery.id }
+      : { id: delivery.id, status: { in: ["FAILED", "PENDING", "SKIPPED"] } },
+    data: { status: "QUEUED" },
+  });
+  if (claim.count === 0) {
+    return { skipped: true, reason: "Delivery already claimed by another worker", delivery };
+  }
+
   const runtimeConfig = await getNotificationRuntimeConfig();
   const meta = delivery.metadata && typeof delivery.metadata === "object" ? delivery.metadata : {};
 
-  // Resolve fresh recipient info when recipientId is available
+  // Resolve fresh recipient info + active account state + live consent
   let recipient = {
     id: delivery.recipientId,
     name: delivery.recipientName || "User",
@@ -592,17 +764,27 @@ async function retryDelivery(deliveryId, { force = false, actorUserId = null } =
     isStudent: delivery.recipientRole === "STUDENT",
     role: delivery.recipientRole,
     whatsappConsent: Boolean(meta.whatsappConsent),
+    isActive: true,
   };
 
   if (delivery.recipientId) {
     if (delivery.recipientRole === "STUDENT") {
       const student = await prisma.student.findUnique({
         where: { id: delivery.recipientId },
-        select: { id: true, name: true, email: true, mobile: true, whatsappConsent: true },
+        select: { id: true, name: true, email: true, mobile: true, whatsappConsent: true, isActive: true },
       });
-      if (student) {
-        recipient = { ...student, studentId: student.id, isStudent: true, role: "STUDENT" };
+      if (!student || !student.isActive) {
+        const skipped = await prisma.notificationDelivery.update({
+          where: { id: delivery.id },
+          data: {
+            status: "SKIPPED",
+            error: "Recipient student account is inactive or no longer exists",
+            nextRetryAt: null,
+          },
+        });
+        return { skipped: true, inactiveRecipient: true, reason: skipped.error, delivery: skipped };
       }
+      recipient = { ...student, studentId: student.id, isStudent: true, role: "STUDENT" };
     } else {
       const user = await prisma.user.findUnique({
         where: { id: delivery.recipientId },
@@ -611,22 +793,33 @@ async function retryDelivery(deliveryId, { force = false, actorUserId = null } =
           name: true,
           email: true,
           role: true,
+          isActive: true,
           whatsappConsent: true,
           faculty: { select: { mobile: true } },
           mentor: { select: { mobile: true } },
         },
       });
-      if (user) {
-        recipient = {
-          id: user.id,
-          userId: user.id,
-          name: user.name,
-          email: user.email,
-          mobile: user.faculty?.mobile || user.mentor?.mobile || undefined,
-          role: user.role,
-          whatsappConsent: Boolean(user.whatsappConsent),
-        };
+      if (!user || !user.isActive) {
+        const skipped = await prisma.notificationDelivery.update({
+          where: { id: delivery.id },
+          data: {
+            status: "SKIPPED",
+            error: "Recipient user account is inactive or no longer exists",
+            nextRetryAt: null,
+          },
+        });
+        return { skipped: true, inactiveRecipient: true, reason: skipped.error, delivery: skipped };
       }
+      recipient = {
+        id: user.id,
+        userId: user.id,
+        name: user.name,
+        email: user.email,
+        mobile: user.faculty?.mobile || user.mentor?.mobile || undefined,
+        role: user.role,
+        isActive: user.isActive,
+        whatsappConsent: Boolean(user.whatsappConsent),
+      };
     }
   }
 
@@ -644,7 +837,8 @@ async function retryDelivery(deliveryId, { force = false, actorUserId = null } =
     runtimeConfig,
   });
 
-  const nextAttempts = (delivery.attempts || 0) + 1;
+  const nextAttempts =
+    outcome.status === "SKIPPED" ? (delivery.attempts || 0) : (delivery.attempts || 0) + 1;
   const shouldScheduleRetry = outcome.status === "FAILED" && nextAttempts < (delivery.maxRetries || 3);
 
   const updated = await prisma.notificationDelivery.update({
@@ -659,6 +853,8 @@ async function retryDelivery(deliveryId, { force = false, actorUserId = null } =
       sentAt: outcome.status === "SENT" ? new Date() : delivery.sentAt,
       metadata: {
         ...meta,
+        whatsappConsent: Boolean(recipient.whatsappConsent),
+        ...(outcome.extraMetadata || {}),
         ...(actorUserId && { lastRetriedBy: actorUserId, lastRetriedAt: new Date().toISOString() }),
       },
     },
@@ -668,9 +864,15 @@ async function retryDelivery(deliveryId, { force = false, actorUserId = null } =
 }
 
 /**
- * Process due failed deliveries in bounded batches (called by scheduler / admin).
+ * Recover stale QUEUED deliveries and process due FAILED retries in bounded batches.
  */
-async function processFailedRetries({ limit = 25 } = {}) {
+async function processFailedRetries({ limit = 25, staleMinutes = STALE_QUEUED_MINUTES } = {}) {
+  const recovery = await recoverStaleQueuedDeliveries({ staleMinutes }).catch(() => ({
+    scanned: 0,
+    recovered: 0,
+    exhausted: 0,
+  }));
+
   const now = new Date();
   const candidates = await prisma.notificationDelivery.findMany({
     where: {
@@ -693,11 +895,16 @@ async function processFailedRetries({ limit = 25 } = {}) {
     }
   }
 
-  return { scanned: eligible.length, retried, succeeded };
+  return {
+    recoveredStale: recovery.recovered,
+    scanned: eligible.length,
+    retried,
+    succeeded,
+  };
 }
 
 /**
- * Cancel pending/queued reminders when a meeting/presentation is rescheduled or cancelled.
+ * Cancel pending/queued/failed reminders when a meeting or presentation is rescheduled or cancelled.
  */
 async function cancelOutdatedReminders({ eventId, reason = "Cancelled or rescheduled" }) {
   if (!eventId) return { count: 0 };
@@ -708,7 +915,7 @@ async function cancelOutdatedReminders({ eventId, reason = "Cancelled or resched
     },
     data: {
       status: "SKIPPED",
-      error: reason,
+      error: formatCancelledError(reason),
       nextRetryAt: null,
     },
   });
@@ -718,6 +925,7 @@ module.exports = {
   dispatchMultiChannel,
   retryDelivery,
   processFailedRetries,
+  recoverStaleQueuedDeliveries,
   cancelOutdatedReminders,
   getManualWhatsAppShareUrl,
   getNotificationRuntimeConfig,
@@ -725,4 +933,5 @@ module.exports = {
   sendSmsApi,
   normalizePhone,
   buildDeliveryKey,
+  STALE_QUEUED_MINUTES,
 };

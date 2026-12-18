@@ -160,8 +160,11 @@ test("WhatsApp Mode & Consent: Manual wa.me default works; Cloud API skips witho
 test("Dispatcher: Dedup keys include reviewType & eventId, QUEUED->SENT/FAILED lifecycle, and bounded retries", async () => {
   const origSettingFind = prisma.systemSetting.findMany;
   const origDeliveryFindUnique = prisma.notificationDelivery.findUnique;
+  const origDeliveryCreate = prisma.notificationDelivery.create;
   const origDeliveryUpsert = prisma.notificationDelivery.upsert;
   const origDeliveryUpdate = prisma.notificationDelivery.update;
+  const origDeliveryUpdateMany = prisma.notificationDelivery.updateMany;
+  const origDeliveryFindMany = prisma.notificationDelivery.findMany;
   const origStuNotifCreate = prisma.studentNotification.create;
   const origStuFindUnique = prisma.student.findUnique;
 
@@ -174,29 +177,60 @@ test("Dispatcher: Dedup keys include reviewType & eventId, QUEUED->SENT/FAILED l
       { key: "WHATSAPP_MODE", value: "manual" },
       { key: "WHATSAPP_CLOUD_ENABLED", value: "false" },
     ];
+    prisma.notificationDelivery.findMany = async () => [];
     prisma.notificationDelivery.findUnique = async ({ where }) => {
       if (where.dedupKey) return store.get(where.dedupKey) || null;
       for (const v of store.values()) if (v.id === where.id) return v;
       return null;
     };
+    prisma.notificationDelivery.create = async ({ data }) => {
+      if (store.has(data.dedupKey)) {
+        const err = new Error("Unique constraint failed");
+        err.code = "P2002";
+        throw err;
+      }
+      const created = {
+        id: `del-${store.size + 1}`,
+        createdAt: new Date(),
+        updatedAt: new Date(),
+        ...data,
+      };
+      store.set(data.dedupKey, created);
+      statusHistory.push({ key: data.dedupKey, status: created.status });
+      return created;
+    };
     prisma.notificationDelivery.upsert = async ({ where, create, update }) => {
       const existing = store.get(where.dedupKey);
       const next = existing
-        ? { ...existing, ...update }
-        : { id: `del-${store.size + 1}`, createdAt: new Date(), ...create };
+        ? { ...existing, ...update, updatedAt: new Date() }
+        : { id: `del-${store.size + 1}`, createdAt: new Date(), updatedAt: new Date(), ...create };
       store.set(where.dedupKey, next);
       statusHistory.push({ key: where.dedupKey, status: next.status });
       return next;
     };
     prisma.notificationDelivery.update = async ({ where, data }) => {
       for (const [k, v] of store.entries()) {
-        if (v.id === where.id) {
-          const updated = { ...v, ...data };
+        if (v.id === where.id || (where.dedupKey && v.dedupKey === where.dedupKey)) {
+          const updated = { ...v, ...data, updatedAt: new Date() };
           store.set(k, updated);
+          statusHistory.push({ key: k, status: updated.status });
           return updated;
         }
       }
       return null;
+    };
+    prisma.notificationDelivery.updateMany = async ({ where, data }) => {
+      let count = 0;
+      for (const [k, v] of store.entries()) {
+        if (where.id && v.id !== where.id) continue;
+        if (where.dedupKey && v.dedupKey !== where.dedupKey) continue;
+        if (typeof where.status === "string" && v.status !== where.status) continue;
+        if (where.status?.in && !where.status.in.includes(v.status)) continue;
+        store.set(k, { ...v, ...data, updatedAt: new Date() });
+        statusHistory.push({ key: k, status: data.status || v.status });
+        count += 1;
+      }
+      return { count };
     };
     prisma.studentNotification.create = async ({ data }) => ({ id: "inapp-1", ...data, createdAt: new Date() });
     prisma.student.findUnique = async () => ({
@@ -204,6 +238,7 @@ test("Dispatcher: Dedup keys include reviewType & eventId, QUEUED->SENT/FAILED l
       name: "Alice",
       email: "alice@test.edu",
       mobile: "9876543210",
+      isActive: true,
       whatsappConsent: false,
     });
 
@@ -248,11 +283,12 @@ test("Dispatcher: Dedup keys include reviewType & eventId, QUEUED->SENT/FAILED l
     });
     assert.equal(resDup.IN_APP.skipped, true);
 
-    // Retry failed EMAIL now with working SMTP
+    // Retry failed EMAIL once backoff window is due with working SMTP
     emailService._setTransporterForTest({
       sendMail: async () => ({ messageId: "smtp-retry-ok", accepted: ["alice@test.edu"] }),
     });
     const failedEmailRecord = [...store.values()].find((d) => d.channel === "EMAIL");
+    failedEmailRecord.nextRetryAt = new Date(Date.now() - 1000);
     const retryRes = await channelService.retryDelivery(failedEmailRecord.id);
     assert.equal(retryRes.delivery.status, "SENT");
     assert.equal(retryRes.delivery.providerMessageId, "smtp-retry-ok");
@@ -277,8 +313,11 @@ test("Dispatcher: Dedup keys include reviewType & eventId, QUEUED->SENT/FAILED l
     emailService._resetEmailStateForTest();
     prisma.systemSetting.findMany = origSettingFind;
     prisma.notificationDelivery.findUnique = origDeliveryFindUnique;
+    prisma.notificationDelivery.create = origDeliveryCreate;
     prisma.notificationDelivery.upsert = origDeliveryUpsert;
     prisma.notificationDelivery.update = origDeliveryUpdate;
+    prisma.notificationDelivery.updateMany = origDeliveryUpdateMany;
+    prisma.notificationDelivery.findMany = origDeliveryFindMany;
     prisma.studentNotification.create = origStuNotifCreate;
     prisma.student.findUnique = origStuFindUnique;
   }
@@ -407,6 +446,9 @@ test("Scheduled Reminders & Cancellation: Presentation 24h/1h reminders & meetin
   const origMeetingFindFirst = prisma.meeting.findFirst;
   const origMeetingUpdate = prisma.meeting.update;
   const origDeliveryFindUnique = prisma.notificationDelivery.findUnique;
+  const origDeliveryFindMany = prisma.notificationDelivery.findMany;
+  const origDeliveryCreate = prisma.notificationDelivery.create;
+  const origDeliveryUpdate = prisma.notificationDelivery.update;
   const origDeliveryUpsert = prisma.notificationDelivery.upsert;
   const origDeliveryUpdateMany = prisma.notificationDelivery.updateMany;
   const origStuNotifCreate = prisma.studentNotification.create;
@@ -416,10 +458,28 @@ test("Scheduled Reminders & Cancellation: Presentation 24h/1h reminders & meetin
   const cancelledQueries = [];
   const presUpdates = [];
   const meetingUpdates = [];
+  const remStore = new Map();
 
   try {
     prisma.systemSetting.findMany = async () => [];
-    prisma.notificationDelivery.findUnique = async () => null;
+    prisma.notificationDelivery.findMany = async () => [];
+    prisma.notificationDelivery.findUnique = async ({ where }) => remStore.get(where.dedupKey) || null;
+    prisma.notificationDelivery.create = async ({ data }) => {
+      if (remStore.has(data.dedupKey)) {
+        const e = new Error("Unique constraint");
+        e.code = "P2002";
+        throw e;
+      }
+      const r = { id: `del-rem-${remStore.size + 1}`, ...data };
+      remStore.set(data.dedupKey, r);
+      return r;
+    };
+    prisma.notificationDelivery.update = async ({ where, data }) => {
+      const prev = remStore.get(where.dedupKey) || {};
+      const next = { ...prev, ...data };
+      remStore.set(where.dedupKey, next);
+      return next;
+    };
     prisma.notificationDelivery.upsert = async ({ create }) => ({ id: "del-rem", ...create });
     prisma.notificationDelivery.updateMany = async (args) => {
       cancelledQueries.push(args);
@@ -507,6 +567,9 @@ test("Scheduled Reminders & Cancellation: Presentation 24h/1h reminders & meetin
     prisma.meeting.findFirst = origMeetingFindFirst;
     prisma.meeting.update = origMeetingUpdate;
     prisma.notificationDelivery.findUnique = origDeliveryFindUnique;
+    prisma.notificationDelivery.findMany = origDeliveryFindMany;
+    prisma.notificationDelivery.create = origDeliveryCreate;
+    prisma.notificationDelivery.update = origDeliveryUpdate;
     prisma.notificationDelivery.upsert = origDeliveryUpsert;
     prisma.notificationDelivery.updateMany = origDeliveryUpdateMany;
     prisma.studentNotification.create = origStuNotifCreate;
@@ -521,14 +584,18 @@ test("Announcements & Template Privacy: Authorized announcements notify scoped t
   const origUserFindMany = prisma.user.findMany;
   const origStuFindMany = prisma.student.findMany;
   const origDeliveryFindUnique = prisma.notificationDelivery.findUnique;
+  const origDeliveryFindMany = prisma.notificationDelivery.findMany;
+  const origDeliveryCreate = prisma.notificationDelivery.create;
   const origDeliveryUpsert = prisma.notificationDelivery.upsert;
   const origDeliveryUpdate = prisma.notificationDelivery.update;
+  const origDeliveryUpdateMany = prisma.notificationDelivery.updateMany;
   const origStuNotifCreate = prisma.studentNotification.create;
   const origNotifCreate = prisma.notification.create;
   const origActivityCreate = prisma.activityLog.create;
 
   const createdUserNotifs = [];
   const createdStudentNotifs = [];
+  const annStore = new Map();
 
   try {
     prisma.systemSetting.findMany = async () => [];
@@ -539,9 +606,25 @@ test("Announcements & Template Privacy: Authorized announcements notify scoped t
     prisma.student.findMany = async () => [
       { id: "stu-1", name: "Student A", email: "s@test.edu", mobile: "9876543210", whatsappConsent: false },
     ];
-    prisma.notificationDelivery.findUnique = async () => null;
+    prisma.notificationDelivery.findMany = async () => [];
+    prisma.notificationDelivery.findUnique = async ({ where }) => annStore.get(where.dedupKey) || null;
+    prisma.notificationDelivery.create = async ({ data }) => {
+      if (annStore.has(data.dedupKey)) {
+        const e = new Error("Unique constraint");
+        e.code = "P2002";
+        throw e;
+      }
+      const r = { id: `del-ann-${annStore.size + 1}`, ...data };
+      annStore.set(data.dedupKey, r);
+      return r;
+    };
     prisma.notificationDelivery.upsert = async ({ create }) => ({ id: "del-ann", ...create });
-    prisma.notificationDelivery.update = async ({ data }) => data;
+    prisma.notificationDelivery.update = async ({ where, data }) => {
+      const next = { ...(annStore.get(where.dedupKey) || {}), ...data };
+      if (where.dedupKey) annStore.set(where.dedupKey, next);
+      return next;
+    };
+    prisma.notificationDelivery.updateMany = async () => ({ count: 0 });
     prisma.notification.create = async ({ data }) => {
       const rec = { id: `n-${createdUserNotifs.length + 1}`, ...data };
       createdUserNotifs.push(rec);
@@ -602,8 +685,11 @@ test("Announcements & Template Privacy: Authorized announcements notify scoped t
     prisma.user.findMany = origUserFindMany;
     prisma.student.findMany = origStuFindMany;
     prisma.notificationDelivery.findUnique = origDeliveryFindUnique;
+    prisma.notificationDelivery.findMany = origDeliveryFindMany;
+    prisma.notificationDelivery.create = origDeliveryCreate;
     prisma.notificationDelivery.upsert = origDeliveryUpsert;
     prisma.notificationDelivery.update = origDeliveryUpdate;
+    prisma.notificationDelivery.updateMany = origDeliveryUpdateMany;
     prisma.studentNotification.create = origStuNotifCreate;
     prisma.notification.create = origNotifCreate;
     prisma.activityLog.create = origActivityCreate;

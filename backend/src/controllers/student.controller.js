@@ -108,6 +108,9 @@ async function updateStudent(req, res, next) {
   try {
     const { id } = req.params;
     const { name, email, mobile, grNumber, isActive, academicYearId, semesterId } = req.body;
+    const existing = await prisma.student.findUnique({ where: { id }, select: { id: true } });
+    if (!existing) return res.status(404).json({ message: "Student not found." });
+
     const student = await prisma.student.update({
       where: { id },
       data: {
@@ -115,11 +118,39 @@ async function updateStudent(req, res, next) {
         ...(email && { email }),
         ...(mobile && { mobile }),
         ...(grNumber !== undefined && { grNumber }),
-        ...(isActive !== undefined && { isActive }),
+        ...(isActive !== undefined && { isActive: Boolean(isActive) }),
         ...(academicYearId && { academicYearId }),
         ...(semesterId && { semesterId }),
       },
     });
+    const { passwordHash, activationToken, ...safe } = student;
+    res.json(safe);
+  } catch (err) { next(err); }
+}
+
+async function setStudentActive(req, res, next) {
+  try {
+    const { id } = req.params;
+    const { isActive } = req.body || {};
+    if (typeof isActive !== "boolean") {
+      return res.status(400).json({ message: "isActive boolean value is required." });
+    }
+
+    const existing = await prisma.student.findUnique({ where: { id }, select: { id: true } });
+    if (!existing) return res.status(404).json({ message: "Student not found." });
+
+    const student = await prisma.student.update({
+      where: { id },
+      data: { isActive },
+    });
+
+    await logActivity({
+      userId: req.user.id,
+      action: isActive ? "STUDENT_ACTIVATED" : "STUDENT_DEACTIVATED",
+      entityType: "Student",
+      entityId: student.id,
+    });
+
     const { passwordHash, activationToken, ...safe } = student;
     res.json(safe);
   } catch (err) { next(err); }
@@ -264,6 +295,7 @@ module.exports = {
   getStudentById,
   createStudent,
   updateStudent,
+  setStudentActive,
   deleteStudent,
   resetStudentPassword,
   activateStudentAccount,

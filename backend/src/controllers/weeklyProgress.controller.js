@@ -2,11 +2,19 @@ const prisma = require("../config/prisma");
 const { calculateProgress } = require("../services/progress.service");
 const { dispatchMultiChannel } = require("../services/channelNotification.service");
 const { logActivity } = require("../services/activityLog.service");
+const { getAccessibleProject } = require("../services/access.service");
 const { SAFE_USER_SELECT, STUDENT_SUMMARY_SELECT } = require("../utils/safeFields");
+
+const STAFF_NOTIFY_USER_SELECT = { ...SAFE_USER_SELECT, whatsappConsent: true };
 
 async function getWeeklyProgress(req, res, next) {
   try {
     const { projectId } = req.params;
+    const accessible = await getAccessibleProject(req.user, projectId);
+    if (!accessible) {
+      return res.status(404).json({ message: "Project not found or not accessible." });
+    }
+
     const progress = await prisma.weeklyProgress.findMany({
       where: { projectId },
       include: {
@@ -34,13 +42,32 @@ async function submitWeeklyProgress(req, res, next) {
       screenshots = [], files = [], milestoneId,
     } = req.body;
 
-    const { id: studentId } = req.user;
+    const { id: studentId, role } = req.user;
+    if (role !== "STUDENT") {
+      return res.status(403).json({ message: "Only project students can submit weekly progress." });
+    }
 
     if (!weekNumber || !taskTitle || !description || !completedWork) {
       return res.status(400).json({ message: "Week number, task title, description, and completed work are required." });
     }
 
-    const student = await prisma.student.findUnique({ where: { id: studentId } });
+    const project = await prisma.project.findUnique({
+      where: { id: projectId },
+      include: {
+        members: { select: { studentId: true } },
+        mentor: { include: { user: { select: STAFF_NOTIFY_USER_SELECT } } },
+        faculty: { include: { user: { select: STAFF_NOTIFY_USER_SELECT } } },
+      },
+    });
+    if (!project) return res.status(404).json({ message: "Project not found." });
+    if (!project.members.some((m) => m.studentId === studentId)) {
+      return res.status(403).json({ message: "You can submit weekly progress only for your own project." });
+    }
+
+    const student = await prisma.student.findUnique({
+      where: { id: studentId },
+      select: STUDENT_SUMMARY_SELECT,
+    });
     if (!student) return res.status(404).json({ message: "Student profile not found." });
 
     const existing = await prisma.weeklyProgress.findUnique({
@@ -67,11 +94,7 @@ async function submitWeeklyProgress(req, res, next) {
       });
     }
 
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
-      include: { mentor: { include: { user: true } }, faculty: { include: { user: true } } },
-    });
-    if (project && project.currentWeek < parseInt(weekNumber)) {
+    if (project.currentWeek < parseInt(weekNumber)) {
       await prisma.project.update({
         where: { id: projectId },
         data: { currentWeek: parseInt(weekNumber), status: "IN_PROGRESS" },
@@ -163,6 +186,11 @@ async function reviewProgress(req, res, next) {
       },
     });
     if (!wp) return res.status(404).json({ message: "Weekly progress not found." });
+
+    const accessible = await getAccessibleProject(req.user, wp.projectId);
+    if (!accessible) {
+      return res.status(403).json({ message: "You are not authorized to review progress for this project." });
+    }
 
     let data = { progressId, status, feedback };
 
@@ -299,6 +327,10 @@ const { fetchGitHubStats } = require("../services/github.service");
 async function getProjectGitHubStats(req, res, next) {
   try {
     const { projectId } = req.params;
+    const accessible = await getAccessibleProject(req.user, projectId);
+    if (!accessible) {
+      return res.status(404).json({ message: "Project not found or not accessible." });
+    }
     const requestedUrl = req.query.url;
 
     let repoUrl = requestedUrl;

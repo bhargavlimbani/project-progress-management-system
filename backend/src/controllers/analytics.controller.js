@@ -1,5 +1,6 @@
 const prisma = require("../config/prisma");
 const { VISIBLE_USER_RELATION } = require("../utils/visibility");
+const { SAFE_USER_SELECT, STUDENT_SUMMARY_SELECT } = require("../utils/safeFields");
 
 // ── Analytics Controller ───────────────────────────────────────────────────
 
@@ -245,9 +246,9 @@ async function getAtRiskProjects(req, res, next) {
       where: { status: { in: ["AT_RISK", "DELAYED"] } },
       include: {
         subject: true,
-        faculty: { include: { user: true } },
-        mentor: { include: { user: true } },
-        members: { include: { student: true } },
+        faculty: { include: { user: { select: SAFE_USER_SELECT } } },
+        mentor: { include: { user: { select: SAFE_USER_SELECT } } },
+        members: { include: { student: { select: STUDENT_SUMMARY_SELECT } } },
       },
       orderBy: { updatedAt: "desc" },
       take: 20,
