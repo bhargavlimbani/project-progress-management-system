@@ -25,6 +25,7 @@ export default function TimelineTab({ project, refetch, user }) {
   const canReview = canManage || user?.role === "MENTOR";
 
   const [milestones, setMilestones] = useState(project.milestones || []);
+  const [filter, setFilter] = useState("ALL");
   const [loading, setLoading] = useState(false);
   const [seeding, setSeeding] = useState(false);
   const [editing, setEditing] = useState(null);
@@ -45,9 +46,13 @@ export default function TimelineTab({ project, refetch, user }) {
   };
 
   useEffect(() => {
-    if (!project.milestones?.length) load();
+    if (project.milestones?.length) {
+      setMilestones(project.milestones);
+    } else {
+      load();
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [project.id]);
+  }, [project.id, project.milestones]);
 
   const seedFromTemplate = async () => {
     setSeeding(true);
@@ -137,8 +142,15 @@ export default function TimelineTab({ project, refetch, user }) {
     }
   };
 
-  const totalWeight = milestones.reduce((s, m) => s + Number(m.weight || 0), 0);
-  const completed = milestones.filter((m) => m.status === "APPROVED").length;
+  const orderedMilestones = [...milestones].sort((a, b) => a.weekNumber - b.weekNumber);
+  const totalWeight = orderedMilestones.reduce((s, m) => s + Number(m.weight || 0), 0);
+  const completed = orderedMilestones.filter((m) => m.status === "APPROVED").length;
+  const pendingCount = orderedMilestones.length - completed;
+  const visibleMilestones = orderedMilestones.filter((m) => {
+    if (filter === "PENDING") return m.status !== "APPROVED";
+    if (filter === "APPROVED") return m.status === "APPROVED";
+    return true;
+  });
 
   if (loading) {
     return (
@@ -212,45 +224,81 @@ export default function TimelineTab({ project, refetch, user }) {
 
       <div className="split-grid">
         <div className="glass-card" style={{ padding: 24 }}>
-          <h3 style={{ fontSize: "0.9375rem", fontWeight: 700, marginBottom: 20 }}>
-            Week-by-week plan
-          </h3>
-          <Timeline milestones={milestones} currentWeek={project.currentWeek} />
+          <div className="flex items-center justify-between gap-2 mb-5" style={{ flexWrap: "wrap" }}>
+            <h3 style={{ fontSize: "0.9375rem", fontWeight: 700 }}>
+              Week-by-week plan
+            </h3>
+            {canManage && (
+              <span style={{ fontSize: "0.75rem", color: "var(--slate-500)" }}>
+                Click any week to edit
+              </span>
+            )}
+          </div>
+          <Timeline
+            milestones={orderedMilestones}
+            currentWeek={project.currentWeek}
+            onSelect={canManage ? openEdit : undefined}
+          />
         </div>
 
         <div style={{ display: "flex", flexDirection: "column", gap: 14 }}>
-          {milestones
-            .filter((m) => m.status !== "APPROVED")
-            .slice(0, 4)
-            .map((milestone) => (
-              <div key={milestone.id}>
-                <MilestoneCard
-                  milestone={milestone}
-                  currentWeek={project.currentWeek}
-                  onEdit={canManage ? openEdit : undefined}
-                  onDelete={canManage ? setDeleting : undefined}
-                />
-                {canReview && milestone.status !== "APPROVED" && (
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    style={{ width: "100%", justifyContent: "center", marginTop: 8 }}
-                    onClick={() => markComplete(milestone)}
-                  >
-                    <CheckCircle2 size={14} />
-                    Mark Week {milestone.weekNumber} complete
-                  </button>
-                )}
-              </div>
-            ))}
+          <div className="flex items-center gap-2" style={{ flexWrap: "wrap" }}>
+            <button
+              type="button"
+              className={`btn btn-sm ${filter === "ALL" ? "btn-primary" : "btn-secondary"}`}
+              onClick={() => setFilter("ALL")}
+            >
+              All ({orderedMilestones.length})
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${filter === "PENDING" ? "btn-primary" : "btn-secondary"}`}
+              onClick={() => setFilter("PENDING")}
+            >
+              Pending ({pendingCount})
+            </button>
+            <button
+              type="button"
+              className={`btn btn-sm ${filter === "APPROVED" ? "btn-primary" : "btn-secondary"}`}
+              onClick={() => setFilter("APPROVED")}
+            >
+              Completed ({completed})
+            </button>
+          </div>
 
-          {milestones.every((m) => m.status === "APPROVED") && (
+          {visibleMilestones.map((milestone) => (
+            <div key={milestone.id}>
+              <MilestoneCard
+                milestone={milestone}
+                currentWeek={project.currentWeek}
+                onEdit={canManage ? openEdit : undefined}
+                onDelete={canManage ? setDeleting : undefined}
+              />
+              {canReview && milestone.status !== "APPROVED" && (
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  style={{ width: "100%", justifyContent: "center", marginTop: 8 }}
+                  onClick={() => markComplete(milestone)}
+                >
+                  <CheckCircle2 size={14} />
+                  Mark Week {milestone.weekNumber} complete
+                </button>
+              )}
+            </div>
+          ))}
+
+          {!visibleMilestones.length && (
             <div className="glass-card" style={{ padding: 20 }}>
               <EmptyState
                 compact
                 icon={CheckCircle2}
-                title="Every milestone approved"
-                message="This project has completed its whole timeline."
+                title={filter === "PENDING" ? "Every milestone approved" : "No matching milestones"}
+                message={
+                  filter === "PENDING"
+                    ? "This project has completed its whole timeline."
+                    : "Switch the filter above to view other milestones."
+                }
               />
             </div>
           )}
