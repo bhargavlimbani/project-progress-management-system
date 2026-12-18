@@ -1,5 +1,6 @@
 const prisma = require("../config/prisma");
-const { gradeFor } = require("../controllers/evaluation.controller");
+const { gradeFor, REVIEW_LABELS, normalizeReviewType } = require("../controllers/evaluation.controller");
+const { SAFE_USER_SELECT, STUDENT_SUMMARY_SELECT } = require("../utils/safeFields");
 
 /**
  * Every report resolves to the same shape:
@@ -26,9 +27,9 @@ const fullProjectInclude = {
   subject: true,
   domain: true,
   academicYear: true,
-  faculty: { include: { user: true } },
-  mentor: { include: { user: true } },
-  members: { include: { student: true } },
+  faculty: { include: { user: { select: SAFE_USER_SELECT } } },
+  mentor: { include: { user: { select: SAFE_USER_SELECT } } },
+  members: { include: { student: { select: STUDENT_SUMMARY_SELECT } } },
 };
 
 // ── 1. Overall project report ─────────────────────────────────────────────
@@ -157,7 +158,7 @@ async function subjectReport(filters = {}) {
     where,
     include: {
       semester: true,
-      faculty: { include: { faculty: { include: { user: true } } } },
+      faculty: { include: { faculty: { include: { user: { select: SAFE_USER_SELECT } } } } },
       projects: true,
     },
     orderBy: { name: "asc" },
@@ -205,7 +206,7 @@ async function subjectReport(filters = {}) {
 async function facultyReport() {
   const faculty = await prisma.faculty.findMany({
     include: {
-      user: true,
+      user: { select: SAFE_USER_SELECT },
       subjects: { include: { subject: true } },
       projects: true,
     },
@@ -256,7 +257,7 @@ async function facultyReport() {
 async function mentorReport() {
   const mentors = await prisma.mentor.findMany({
     include: {
-      user: true,
+      user: { select: SAFE_USER_SELECT },
       domains: { include: { domain: true } },
       projects: true,
       weeklyReviews: true,
@@ -353,13 +354,16 @@ async function domainReport() {
 async function weeklySubmissionReport(filters = {}) {
   const where = {};
   if (filters.projectId) where.projectId = filters.projectId;
+  if (filters.scope || filters.subjectId || filters.academicYearId) {
+    where.project = buildProjectWhere(filters);
+  }
 
   const submissions = await prisma.weeklyProgress.findMany({
     where,
     include: {
-      student: true,
-      project: { include: { subject: true, mentor: { include: { user: true } } } },
-      reviews: { include: { mentor: { include: { user: true } } } },
+      student: { select: STUDENT_SUMMARY_SELECT },
+      project: { include: { subject: true, mentor: { include: { user: { select: SAFE_USER_SELECT } } } } },
+      reviews: { include: { mentor: { include: { user: { select: SAFE_USER_SELECT } } } } },
     },
     orderBy: [{ weekNumber: "asc" }, { submittedAt: "desc" }],
   });
@@ -475,23 +479,43 @@ async function delayedProjectReport(filters = {}) {
 // ── 9. Final evaluation report ────────────────────────────────────────────
 async function evaluationReport(filters = {}) {
   const where = {};
-  if (filters.subjectId) where.project = { subjectId: filters.subjectId };
+  const projectWhere = buildProjectWhere(filters);
+  if (Object.keys(projectWhere).length > 0) where.project = projectWhere;
+  if (filters.projectId) where.projectId = filters.projectId;
+  if (filters.reviewType) where.reviewType = normalizeReviewType(filters.reviewType);
+  if (filters.callerRole && filters.callerRole !== "ADMIN" && filters.callerRole !== "FACULTY") {
+    // Non-faculty / mentors should not receive unpublished draft results
+    where.isPublished = true;
+  }
 
   const evaluations = await prisma.evaluation.findMany({
     where,
     include: {
       marks: { include: { criteria: true } },
-      faculty: { include: { user: true } },
-      project: { include: fullProjectInclude },
+      faculty: { include: { user: { select: SAFE_USER_SELECT } } },
+      project: {
+        include: {
+          ...fullProjectInclude,
+          subject: {
+            include: { evaluationCriteria: { where: { isActive: true } } },
+          },
+        },
+      },
     },
-    orderBy: { totalMarks: "desc" },
+    orderBy: [{ reviewType: "asc" }, { totalMarks: "desc" }],
   });
 
   const rows = evaluations.map((e) => {
-    const maxTotal = e.marks.reduce((s, m) => s + m.criteria.maxMarks, 0);
-    const percentage = maxTotal ? (e.totalMarks / maxTotal) * 100 : 0;
+    const subjectCriteriaForReview = (e.project.subject?.evaluationCriteria || []).filter(
+      (c) => c.reviewType === e.reviewType
+    );
+    const maxTotal = subjectCriteriaForReview.length
+      ? subjectCriteriaForReview.reduce((s, c) => s + c.maxMarks, 0)
+      : e.marks.reduce((s, m) => s + m.criteria.maxMarks, 0);
+    const percentage = maxTotal ? ((e.totalMarks || 0) / maxTotal) * 100 : 0;
     return {
       project: e.project.title,
+      review: REVIEW_LABELS[e.reviewType] || e.reviewType,
       subject: e.project.subject?.name || "—",
       students: studentNames(e.project),
       enrollment: enrollments(e.project),
@@ -500,24 +524,27 @@ async function evaluationReport(filters = {}) {
       max: maxTotal,
       percentage: pct(percentage),
       grade: e.grade || gradeFor(percentage),
+      status: e.isPublished ? "Published" : "Draft",
       completed: dateStr(e.completedAt),
     };
   });
 
   return {
-    title: "Final Evaluation Report",
+    title: "Project Evaluation Report",
     subtitle: filterSubtitle(filters),
     columns: [
-      { key: "project", label: "Project", width: 30 },
-      { key: "subject", label: "Subject", width: 22 },
-      { key: "students", label: "Student(s)", width: 26 },
-      { key: "enrollment", label: "Enrollment", width: 18 },
-      { key: "mentor", label: "Mentor", width: 20 },
+      { key: "project", label: "Project", width: 28 },
+      { key: "review", label: "Review", width: 13 },
+      { key: "subject", label: "Subject", width: 20 },
+      { key: "students", label: "Student(s)", width: 24 },
+      { key: "enrollment", label: "Enrollment", width: 16 },
+      { key: "mentor", label: "Mentor", width: 18 },
       { key: "obtained", label: "Marks", width: 9 },
       { key: "max", label: "Out Of", width: 9 },
-      { key: "percentage", label: "Percentage", width: 12 },
+      { key: "percentage", label: "Percentage", width: 11 },
       { key: "grade", label: "Grade", width: 8 },
-      { key: "completed", label: "Completed", width: 12 },
+      { key: "status", label: "Status", width: 10 },
+      { key: "completed", label: "Published", width: 12 },
     ],
     rows,
     summary: [
@@ -537,16 +564,19 @@ async function evaluationReport(filters = {}) {
 // ── Helpers ───────────────────────────────────────────────────────────────
 
 function buildProjectWhere(filters = {}) {
-  const where = {};
-  if (filters.academicYearId) where.academicYearId = filters.academicYearId;
-  if (filters.subjectId) where.subjectId = filters.subjectId;
-  if (filters.domainId) where.domainId = filters.domainId;
-  if (filters.facultyId) where.facultyId = filters.facultyId;
-  if (filters.mentorId) where.mentorId = filters.mentorId;
-  if (filters.status) where.status = filters.status;
-  // Caller-derived scope, merged by the controller.
-  if (filters.scope) Object.assign(where, filters.scope);
-  return where;
+  const base = {};
+  if (filters.academicYearId) base.academicYearId = filters.academicYearId;
+  if (filters.subjectId) base.subjectId = filters.subjectId;
+  if (filters.domainId) base.domainId = filters.domainId;
+  if (filters.facultyId) base.facultyId = filters.facultyId;
+  if (filters.mentorId) base.mentorId = filters.mentorId;
+  if (filters.status) base.status = filters.status;
+  if (filters.projectId) base.id = filters.projectId;
+  // Compose caller-derived scope with AND so client filters can never override it.
+  if (filters.scope && Object.keys(filters.scope).length > 0) {
+    return Object.keys(base).length > 0 ? { AND: [base, filters.scope] } : filters.scope;
+  }
+  return base;
 }
 
 function filterSubtitle(filters = {}) {

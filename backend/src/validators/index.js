@@ -261,17 +261,35 @@ const presentation = (d) =>
     .result();
 
 // ── Evaluation ────────────────────────────────────────────────────────────
+const VALID_REVIEW_TYPES = ["REVIEW_1", "REVIEW_2", "FINAL_REVIEW"];
+const VALID_CRITERIA_SCOPES = ["TEAM", "INDIVIDUAL"];
+
 const evaluationCriteria = (d) => {
   const list = Array.isArray(d.criteria) ? d.criteria : [];
-  const c = checker().custom("criteria", list.length === 0, "Add at least one criterion.");
+  const c = checker()
+    .oneOf("reviewType", d.reviewType, VALID_REVIEW_TYPES, "Review type")
+    .custom("criteria", list.length === 0, "Add at least one criterion.");
 
+  const seenNames = new Set();
   list.forEach((item, i) => {
-    if (!item?.name || String(item.name).trim() === "") {
+    const trimmed = item?.name ? String(item.name).trim() : "";
+    if (!trimmed) {
       c.custom(`criteria[${i}].name`, true, "Criterion name is required.");
+    } else {
+      const normalized = trimmed.toLowerCase();
+      if (seenNames.has(normalized)) {
+        c.custom(`criteria[${i}].name`, true, `Duplicate criterion "${trimmed}" in this review.`);
+      }
+      seenNames.add(normalized);
     }
+
     const marks = Number(item?.maxMarks);
-    if (Number.isNaN(marks) || marks <= 0) {
+    if (!Number.isFinite(marks) || marks <= 0) {
       c.custom(`criteria[${i}].maxMarks`, true, "Max marks must be greater than 0.");
+    }
+
+    if (item?.scope !== undefined && item?.scope !== null && !VALID_CRITERIA_SCOPES.includes(item.scope)) {
+      c.custom(`criteria[${i}].scope`, true, "Scope must be TEAM or INDIVIDUAL.");
     }
   });
 
@@ -279,20 +297,90 @@ const evaluationCriteria = (d) => {
 };
 
 const evaluationMarks = (d) => {
-  const list = Array.isArray(d.marks) ? d.marks : (Array.isArray(d.teamMarks) ? d.teamMarks : []);
-  const hasStudentEvals = Array.isArray(d.studentEvaluations) && d.studentEvaluations.length > 0;
-  const c = checker().custom("marks", list.length === 0 && !hasStudentEvals, "Award marks for at least one criterion.");
+  const rawTeam = Array.isArray(d.teamMarks) ? d.teamMarks : (Array.isArray(d.marks) ? d.marks : []);
+  const studentList = Array.isArray(d.studentEvaluations) ? d.studentEvaluations : [];
+  const c = checker()
+    .oneOf("reviewType", d.reviewType, VALID_REVIEW_TYPES, "Review type")
+    .custom(
+      "marks",
+      rawTeam.length === 0 && studentList.length === 0,
+      "Award marks for at least one criterion or student."
+    );
 
-  list.forEach((m, i) => {
-    if (!m?.criteriaId) c.custom(`marks[${i}].criteriaId`, true, "Criterion is required.");
+  const seenTeamCriteria = new Set();
+  rawTeam.forEach((m, i) => {
+    if (!m?.criteriaId) {
+      c.custom(`marks[${i}].criteriaId`, true, "Criterion is required.");
+    } else if (seenTeamCriteria.has(m.criteriaId)) {
+      c.custom(`marks[${i}].criteriaId`, true, "Duplicate criterion in team marks.");
+    } else {
+      seenTeamCriteria.add(m.criteriaId);
+    }
     const awarded = Number(m?.marksAwarded);
-    if (Number.isNaN(awarded) || awarded < 0) {
+    if (!Number.isFinite(awarded) || awarded < 0) {
       c.custom(`marks[${i}].marksAwarded`, true, "Marks must be zero or more.");
+    }
+  });
+
+  const seenStudents = new Set();
+  studentList.forEach((se, sIdx) => {
+    if (!se?.studentId) {
+      c.custom(`studentEvaluations[${sIdx}].studentId`, true, "Student ID is required.");
+    } else if (seenStudents.has(se.studentId)) {
+      c.custom(`studentEvaluations[${sIdx}].studentId`, true, "Duplicate student evaluation entry.");
+    } else {
+      seenStudents.add(se.studentId);
+    }
+
+    if (se?.vivaMarks !== undefined && se?.vivaMarks !== null) {
+      const viva = Number(se.vivaMarks);
+      if (!Number.isFinite(viva) || viva < 0) {
+        c.custom(`studentEvaluations[${sIdx}].vivaMarks`, true, "Viva marks must be zero or more.");
+      }
+    }
+
+    if (se?.contributionMarks !== undefined && se?.contributionMarks !== null) {
+      const contrib = Number(se.contributionMarks);
+      if (!Number.isFinite(contrib) || contrib < 0) {
+        c.custom(`studentEvaluations[${sIdx}].contributionMarks`, true, "Contribution marks must be zero or more.");
+      }
+    }
+
+    if (se?.feedback !== undefined && se?.feedback !== null && String(se.feedback).length > 4000) {
+      c.custom(`studentEvaluations[${sIdx}].feedback`, true, "Feedback must not exceed 4000 characters.");
+    }
+
+    if (Array.isArray(se?.marks)) {
+      const seenStudentCriteria = new Set();
+      se.marks.forEach((sm, mIdx) => {
+        if (!sm?.criteriaId) {
+          c.custom(`studentEvaluations[${sIdx}].marks[${mIdx}].criteriaId`, true, "Criterion is required.");
+        } else if (seenStudentCriteria.has(sm.criteriaId)) {
+          c.custom(`studentEvaluations[${sIdx}].marks[${mIdx}].criteriaId`, true, "Duplicate criterion for student.");
+        } else {
+          seenStudentCriteria.add(sm.criteriaId);
+        }
+        const awarded = Number(sm?.marksAwarded);
+        if (!Number.isFinite(awarded) || awarded < 0) {
+          c.custom(`studentEvaluations[${sIdx}].marks[${mIdx}].marksAwarded`, true, "Marks must be zero or more.");
+        }
+      });
     }
   });
 
   return c.result();
 };
+
+const privateFeedback = (d) =>
+  checker()
+    .oneOf("reviewType", d.reviewType, VALID_REVIEW_TYPES, "Review type")
+    .custom(
+      "feedback",
+      typeof d.feedback !== "string" || d.feedback.trim().length === 0,
+      "Private feedback comment is required."
+    )
+    .maxLength("feedback", d.feedback, 4000, "Private feedback")
+    .result();
 
 // ── Chat ──────────────────────────────────────────────────────────────────
 const message = (d) =>
@@ -328,5 +416,6 @@ module.exports = {
   presentation,
   evaluationCriteria,
   evaluationMarks,
+  privateFeedback,
   message,
 };

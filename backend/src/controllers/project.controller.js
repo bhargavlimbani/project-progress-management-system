@@ -1,6 +1,7 @@
 const prisma = require("../config/prisma");
 const { logActivity } = require("../services/activityLog.service");
-const { notifyUser, notifyStudent, notifyProjectTeam } = require("../services/notification.service");
+const { notifyStudent } = require("../services/notification.service");
+const { dispatchMultiChannel } = require("../services/channelNotification.service");
 const { recommendMentor, getMentorsForDomain, getAllMentorsWithWorkload } = require("../services/mentorRecommendation.service");
 const { calculateProgress } = require("../services/progress.service");
 const { scopeProjectWhere, getAccessibleProject } = require("../services/access.service");
@@ -124,13 +125,43 @@ async function getProjectById(req, res, next) {
         conversations: {
           include: { participants: true, messages: { take: 1, orderBy: { sentAt: "desc" } } },
         },
-        evaluation: { include: { marks: { include: { criteria: true } } } },
+        evaluations:
+          req.user.role === "STUDENT"
+            ? {
+                where: { isPublished: true },
+                include: {
+                  marks: { include: { criteria: true } },
+                  studentEvaluations: {
+                    where: { studentId: req.user.id },
+                    include: { marks: { include: { criteria: true } } },
+                  },
+                },
+                orderBy: { reviewType: "asc" },
+              }
+            : {
+                include: {
+                  marks: { include: { criteria: true } },
+                  studentEvaluations: {
+                    include: {
+                      student: { select: STUDENT_SUMMARY_SELECT },
+                      marks: { include: { criteria: true } },
+                    },
+                  },
+                },
+                orderBy: { reviewType: "asc" },
+              },
         presentations: { orderBy: { scheduledAt: "desc" } },
         meetings: { orderBy: { scheduledAt: "desc" }, take: 10 },
       },
     });
     if (!project) return res.status(404).json({ message: "Project not found." });
-    res.json(project);
+
+    // Backwards-compatible `evaluation` alias (already privacy-filtered for students)
+    const finalEval =
+      project.evaluations?.find((e) => e.reviewType === "FINAL_REVIEW") ||
+      project.evaluations?.[0] ||
+      null;
+    res.json({ ...project, evaluation: finalEval });
   } catch (err) { next(err); }
 }
 
@@ -304,19 +335,32 @@ async function submitProjectIdea(req, res, next) {
 
     await prisma.project.update({ where: { id: projectId }, data: { status: "IDEA_SUBMITTED", ...(domainId && { domainId }) } });
 
-    // Notify faculty if assigned
-    if (project.facultyId) {
+    // Notify faculty if assigned and setting allows
+    const notifySetting = await prisma.systemSetting.findUnique({ where: { key: "NOTIFY_ON_IDEA_SUBMISSION" } });
+    if (project.facultyId && notifySetting?.value !== "false") {
       const faculty = await prisma.faculty.findUnique({
         where: { id: project.facultyId },
         include: { user: true },
       });
       if (faculty?.user?.id) {
-        await notifyUser({
-          userId: faculty.user.id,
-          type: "GENERAL",
+        await dispatchMultiChannel({
+          dedupKey: `idea-submitted-${idea.id}-${Date.now()}-${faculty.user.id}`,
+          channels: ["IN_APP", "EMAIL"],
+          recipient: {
+            id: faculty.user.id,
+            userId: faculty.user.id,
+            name: faculty.user.name,
+            email: faculty.user.email,
+            mobile: faculty.mobile,
+            role: "FACULTY",
+            whatsappConsent: faculty.user.whatsappConsent,
+          },
           title: "New Project Idea Submitted",
           body: `A new project idea "${title}" has been submitted for your review.`,
           link: `/faculty/projects/${projectId}/idea`,
+          emailTemplate: "ideaEvent",
+          emailData: { projectTitle: title, statusLabel: "Submitted for Review" },
+          metadata: { notificationType: "IDEA_SUBMITTED", projectId, eventId: idea.id },
         });
       }
     }
@@ -336,8 +380,12 @@ async function reviewProjectIdea(req, res, next) {
       return res.status(400).json({ message: "Valid status (APPROVED, REJECTED, CHANGES_REQUIRED) is required." });
     }
 
-    const project = await prisma.project.findUnique({ where: { id: projectId }, include: { idea: true, members: true } });
-    if (!project?.idea) return res.status(404).json({ message: "Project idea not found." });
+    const project = await getAccessibleProject(req.user, projectId, {
+      idea: true,
+      members: { include: { student: true } },
+    });
+    if (!project) return res.status(404).json({ message: "Project not found or not accessible." });
+    if (!project.idea) return res.status(404).json({ message: "Project idea not found." });
 
     const faculty = await prisma.faculty.findUnique({ where: { userId } });
     let reviewerId = faculty?.id;
@@ -349,8 +397,8 @@ async function reviewProjectIdea(req, res, next) {
       return res.status(403).json({ message: "Faculty profile not found." });
     }
 
-    await prisma.$transaction(async (tx) => {
-      await tx.ideaReview.create({
+    const createdReview = await prisma.$transaction(async (tx) => {
+      const review = await tx.ideaReview.create({
         data: { ideaId: project.idea.id, reviewerId: reviewerId || null, status, comments: comments || null },
       });
       await tx.projectIdea.update({ where: { projectId }, data: { status } });
@@ -360,16 +408,37 @@ async function reviewProjectIdea(req, res, next) {
       else if (status === "REJECTED") newProjectStatus = "REJECTED";
       else newProjectStatus = "CHANGES_REQUIRED";
       await tx.project.update({ where: { id: projectId }, data: { status: newProjectStatus } });
+      return review;
     });
 
-    // Notify students
+    const notifType =
+      status === "APPROVED"
+        ? "IDEA_APPROVED"
+        : status === "REJECTED"
+          ? "IDEA_REJECTED"
+          : "IDEA_CHANGES_REQUIRED";
+    const statusLabel =
+      status === "APPROVED" ? "Approved" : status === "REJECTED" ? "Rejected" : "Changes Required";
+
     for (const m of project.members) {
-      await notifyStudent({
-        studentId: m.studentId,
-        type: status === "APPROVED" ? "IDEA_APPROVED" : status === "REJECTED" ? "IDEA_REJECTED" : "IDEA_CHANGES_REQUIRED",
-        title: `Project Idea ${status === "APPROVED" ? "Approved" : status === "REJECTED" ? "Rejected" : "Changes Required"}`,
-        body: comments || `Your project idea has been ${status.toLowerCase().replace("_", " ")}.`,
+      await dispatchMultiChannel({
+        dedupKey: `idea-reviewed-${createdReview.id}-${m.studentId}`,
+        channels: ["IN_APP", "EMAIL"],
+        recipient: {
+          id: m.student.id,
+          studentId: m.student.id,
+          name: m.student.name,
+          email: m.student.email,
+          mobile: m.student.mobile,
+          whatsappConsent: m.student.whatsappConsent,
+          isStudent: true,
+        },
+        title: `Project Idea ${statusLabel}`,
+        body: comments || `Your project idea for "${project.title}" has been ${statusLabel.toLowerCase()}.`,
         link: `/student/projects/${projectId}`,
+        emailTemplate: "ideaEvent",
+        emailData: { projectTitle: project.title, statusLabel, comments },
+        metadata: { notificationType: notifType, projectId, eventId: createdReview.id },
       });
     }
 
@@ -381,11 +450,8 @@ async function reviewProjectIdea(req, res, next) {
 async function getMentorRecommendation(req, res, next) {
   try {
     const { projectId } = req.params;
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
-      include: { domain: true },
-    });
-    if (!project) return res.status(404).json({ message: "Project not found." });
+    const project = await getAccessibleProject(req.user, projectId, { domain: true });
+    if (!project) return res.status(404).json({ message: "Project not found or not accessible." });
 
     const { recommended, allMentors, domainMatchesCount } = await getAllMentorsWithWorkload(project.domainId);
 
@@ -408,23 +474,60 @@ async function assignMentor(req, res, next) {
     const { mentorId } = req.body;
     const { id: userId } = req.user;
 
-    const project = await prisma.project.findUnique({ where: { id: projectId }, include: { members: true } });
-    if (!project) return res.status(404).json({ message: "Project not found." });
+    const project = await getAccessibleProject(req.user, projectId, {
+      members: { include: { student: true } },
+    });
+    if (!project) return res.status(404).json({ message: "Project not found or not accessible." });
 
     await prisma.project.update({
       where: { id: projectId },
       data: { mentorId, status: "MENTOR_ASSIGNED" },
     });
 
-    // Notify students
     const mentor = await prisma.mentor.findUnique({ where: { id: mentorId }, include: { user: true } });
+    const mentorName = mentor?.user?.name || "Assigned Mentor";
+
     for (const m of project.members) {
-      await notifyStudent({
-        studentId: m.studentId,
-        type: "MENTOR_ASSIGNED",
+      await dispatchMultiChannel({
+        dedupKey: `mentor-assigned-${projectId}-${mentorId}-${m.studentId}`,
+        channels: ["IN_APP", "EMAIL"],
+        recipient: {
+          id: m.student.id,
+          studentId: m.student.id,
+          name: m.student.name,
+          email: m.student.email,
+          mobile: m.student.mobile,
+          whatsappConsent: m.student.whatsappConsent,
+          isStudent: true,
+        },
         title: "Mentor Assigned",
-        body: `${mentor?.user?.name} has been assigned as your mentor.`,
+        body: `${mentorName} has been assigned as your mentor for "${project.title}".`,
         link: `/student/projects/${projectId}`,
+        emailTemplate: "mentorAssigned",
+        emailData: { projectTitle: project.title, mentorName },
+        metadata: { notificationType: "MENTOR_ASSIGNED", projectId, eventId: mentorId },
+      });
+    }
+
+    if (mentor?.user) {
+      await dispatchMultiChannel({
+        dedupKey: `mentor-assigned-${projectId}-${mentorId}-${mentor.userId}`,
+        channels: ["IN_APP", "EMAIL"],
+        recipient: {
+          id: mentor.userId,
+          userId: mentor.userId,
+          name: mentor.user.name,
+          email: mentor.user.email,
+          mobile: mentor.mobile,
+          role: "MENTOR",
+          whatsappConsent: mentor.user.whatsappConsent,
+        },
+        title: "New Project Assigned for Mentorship",
+        body: `You have been assigned as mentor for project "${project.title}".`,
+        link: `/mentor/projects/${projectId}`,
+        emailTemplate: "mentorAssigned",
+        emailData: { projectTitle: project.title, mentorName },
+        metadata: { notificationType: "MENTOR_ASSIGNED", projectId, eventId: mentorId },
       });
     }
 
@@ -498,32 +601,40 @@ const { generateProjectReportPdf } = require("../services/projectReportPdf.servi
 async function downloadProjectReportPdf(req, res, next) {
   try {
     const { id: projectId } = req.params;
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
+    const scope = await scopeProjectWhere(req.user);
+    const project = await prisma.project.findFirst({
+      where: { AND: [{ id: projectId }, scope] },
       include: {
         subject: true,
         academicYear: true,
         domain: true,
-        faculty: { include: { user: true } },
-        mentor: { include: { user: true } },
-        members: { include: { student: true } },
+        faculty: { include: { user: { select: SAFE_USER_SELECT } } },
+        mentor: { include: { user: { select: SAFE_USER_SELECT } } },
+        members: { include: { student: { select: STUDENT_SUMMARY_SELECT } } },
         milestones: true,
         weeklyProgress: true,
         documents: true,
       },
     });
 
-    if (!project) return res.status(404).json({ message: "Project not found." });
+    if (!project) return res.status(404).json({ message: "Project not found or not accessible." });
 
-    const evaluation = await prisma.evaluation.findUnique({
-      where: { projectId },
+    const isStudent = req.user.role === "STUDENT";
+    const evaluations = await prisma.evaluation.findMany({
+      where: {
+        projectId,
+        ...(isStudent && { isPublished: true }),
+      },
       include: {
         marks: { include: { criteria: true } },
-        studentEvaluations: { include: { student: true } },
+        studentEvaluations: isStudent
+          ? { where: { studentId: req.user.id }, include: { student: { select: STUDENT_SUMMARY_SELECT } } }
+          : { include: { student: { select: STUDENT_SUMMARY_SELECT } } },
       },
+      orderBy: { reviewType: "asc" },
     });
 
-    const pdfBuffer = await generateProjectReportPdf(project, evaluation);
+    const pdfBuffer = await generateProjectReportPdf(project, evaluations);
 
     const safeTitle = (project.title || "project")
       .replace(/[^a-zA-Z0-9-_]/g, "_")
@@ -541,9 +652,20 @@ async function addProjectMember(req, res, next) {
     const { id: projectId } = req.params;
     const { studentId, enrollmentNumber } = req.body;
 
+    const project = await getAccessibleProject(req.user, projectId, {
+      members: { include: { student: { select: STUDENT_SUMMARY_SELECT } } },
+    });
+    if (!project) return res.status(404).json({ message: "Project not found or not accessible." });
+
+    const isStaff = req.user.role === "ADMIN" || req.user.role === "FACULTY";
+    const isLead = req.user.role === "STUDENT" && project.members.some((m) => m.studentId === req.user.id && m.isLead);
+    if (!isStaff && !isLead) {
+      return res.status(403).json({ message: "Only faculty, admin, or the team lead can add teammates." });
+    }
+
     let targetStudent = null;
     if (studentId) {
-      targetStudent = await prisma.student.findUnique({ where: { id: studentId } });
+      targetStudent = await prisma.student.findUnique({ where: { id: studentId }, select: STUDENT_SUMMARY_SELECT });
     } else if (enrollmentNumber) {
       const term = String(enrollmentNumber).trim();
       targetStudent = await prisma.student.findFirst({
@@ -553,18 +675,13 @@ async function addProjectMember(req, res, next) {
             { email: { equals: term, mode: "insensitive" } },
           ],
         },
+        select: STUDENT_SUMMARY_SELECT,
       });
     }
 
     if (!targetStudent) {
       return res.status(404).json({ message: "Student not found with that enrollment number or email." });
     }
-
-    const project = await prisma.project.findUnique({
-      where: { id: projectId },
-      include: { members: { include: { student: true } } },
-    });
-    if (!project) return res.status(404).json({ message: "Project not found." });
 
     const member = await prisma.projectMember.upsert({
       where: {
@@ -576,7 +693,7 @@ async function addProjectMember(req, res, next) {
         isLead: false,
       },
       update: {},
-      include: { student: true },
+      include: { student: { select: STUDENT_SUMMARY_SELECT } },
     });
 
     // Notify the invited student
@@ -595,6 +712,15 @@ async function addProjectMember(req, res, next) {
 async function removeProjectMember(req, res, next) {
   try {
     const { id: projectId, memberId } = req.params;
+
+    const project = await getAccessibleProject(req.user, projectId, { members: true });
+    if (!project) return res.status(404).json({ message: "Project not found or not accessible." });
+
+    const isStaff = req.user.role === "ADMIN" || req.user.role === "FACULTY";
+    const isLead = req.user.role === "STUDENT" && project.members.some((m) => m.studentId === req.user.id && m.isLead);
+    if (!isStaff && !isLead) {
+      return res.status(403).json({ message: "Only faculty, admin, or the team lead can remove teammates." });
+    }
 
     const member = await prisma.projectMember.findFirst({
       where: {

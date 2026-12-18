@@ -1,17 +1,15 @@
 const prisma = require("../config/prisma");
 const { calculateProgress } = require("./progress.service");
-const { notifyUser, notifyStudent } = require("./notification.service");
-const { sendTemplate } = require("./email.service");
-const { dispatchMultiChannel } = require("./channelNotification.service");
+const { dispatchMultiChannel, processFailedRetries } = require("./channelNotification.service");
 const { env } = require("../config/env");
 
 /**
  * The system's core promise (spec §3): it is not enough to know whether a
  * project finished — we need to know whether it progressed each week.
  *
- * This module runs the comparison of expected vs actual progress across every
- * active project, advances the week counter as the calendar moves, and nudges
- * everyone who needs to act.
+ * This module runs expected-vs-actual sweeps, staff digests, and configurable
+ * multi-channel reminders (24h/1h presentations & meetings, milestone deadlines,
+ * and weekly progress deadlines).
  */
 
 const ACTIVE_STATUSES = [
@@ -26,6 +24,33 @@ const ACTIVE_STATUSES = [
 
 const MS_PER_WEEK = 7 * 24 * 60 * 60 * 1000;
 
+async function getReminderSettings() {
+  const defaults = {
+    REMINDER_24H_ENABLED: true,
+    REMINDER_1H_ENABLED: true,
+    REMINDER_MEETINGS_ENABLED: true,
+    REMINDER_MILESTONES_ENABLED: true,
+    REMINDER_WEEKLY_ENABLED: true,
+    MILESTONE_REMINDER_HOURS: 48,
+  };
+  try {
+    const rows = await prisma.systemSetting.findMany({
+      where: { key: { in: Object.keys(defaults) } },
+    });
+    for (const r of rows) {
+      if (r.key === "MILESTONE_REMINDER_HOURS") {
+        const hrs = Number(r.value);
+        if (Number.isFinite(hrs) && hrs > 0) defaults[r.key] = hrs;
+      } else {
+        defaults[r.key] = r.value !== "false";
+      }
+    }
+  } catch {
+    // Fall back to defaults cleanly
+  }
+  return defaults;
+}
+
 /**
  * Which week a project is in, derived from its start date rather than a
  * counter someone has to remember to increment.
@@ -39,7 +64,6 @@ function weekFromStartDate(startDate, durationWeeks) {
 
 /**
  * Recalculate progress and risk for every active project.
- * Returns a summary so the caller (cron or an admin action) can report it.
  */
 async function sweepProjects() {
   const projects = await prisma.project.findMany({
@@ -52,7 +76,6 @@ async function sweepProjects() {
   for (const project of projects) {
     summary.scanned += 1;
 
-    // Keep currentWeek honest against the calendar before judging progress.
     const durationWeeks = project.subject?.durationWeeks || 12;
     const derivedWeek = weekFromStartDate(project.startDate, durationWeeks);
     if (derivedWeek !== null && derivedWeek !== project.currentWeek) {
@@ -63,7 +86,6 @@ async function sweepProjects() {
       summary.weekAdvanced += 1;
     }
 
-    // calculateProgress writes the new status and fires notifications on change.
     await calculateProgress(project.id);
 
     const updated = await prisma.project.findUnique({
@@ -81,9 +103,14 @@ async function sweepProjects() {
 
 /**
  * Remind students who have not submitted progress for the week their project
- * is currently in. In-app notification plus an email (spec §46).
+ * is currently in. Deduplicated per (project, week, student).
  */
 async function sendWeeklyReminders() {
+  const cfg = await getReminderSettings();
+  if (!cfg.REMINDER_WEEKLY_ENABLED) {
+    return { remindersSent: 0, skipped: "Weekly reminders disabled in settings" };
+  }
+
   const projects = await prisma.project.findMany({
     where: { status: { in: ACTIVE_STATUSES }, currentWeek: { gt: 0 } },
     include: {
@@ -106,22 +133,32 @@ async function sendWeeklyReminders() {
       if (submittedThisWeek.has(member.studentId)) continue;
 
       const student = member.student;
-      const link = `${env.appBaseUrl}/student/projects/${project.id}`;
-
-      await notifyStudent({
-        studentId: student.id,
-        type: "WEEKLY_PROGRESS_REMINDER",
+      await dispatchMultiChannel({
+        dedupKey: `weekly-reminder-${project.id}-w${project.currentWeek}-${student.id}`,
+        channels: ["IN_APP", "EMAIL"],
+        recipient: {
+          id: student.id,
+          studentId: student.id,
+          name: student.name,
+          email: student.email,
+          mobile: student.mobile,
+          whatsappConsent: student.whatsappConsent,
+          isStudent: true,
+        },
         title: `Week ${project.currentWeek} progress is due`,
         body: `Submit your Week ${project.currentWeek} update for "${project.title}" with evidence attached.`,
-        link: `/student/projects/${project.id}`,
-      });
-
-      sendTemplate("weeklyReminder", student.email, {
-        name: student.name,
-        weekNumber: project.currentWeek,
-        projectTitle: project.title,
-        dueLabel: "this week",
-        link,
+        link: `/student/projects/${project.id}?tab=progress`,
+        emailTemplate: "weeklyReminder",
+        emailData: {
+          weekNumber: project.currentWeek,
+          projectTitle: project.title,
+          dueLabel: "this week",
+        },
+        metadata: {
+          notificationType: "WEEKLY_PROGRESS_REMINDER",
+          projectId: project.id,
+          weekNumber: project.currentWeek,
+        },
       });
 
       sent += 1;
@@ -133,10 +170,11 @@ async function sendWeeklyReminders() {
 
 /**
  * Digest emails for staff: mentors get their pending review count, faculty
- * get their at-risk count. Sent as one message each rather than per event.
+ * get their at-risk count. Deduplicated per user per day.
  */
 async function sendStaffDigests() {
   const result = { mentorDigests: 0, facultyDigests: 0 };
+  const dateKey = new Date().toISOString().slice(0, 10);
 
   const mentors = await prisma.mentor.findMany({ include: { user: true } });
   for (const mentor of mentors) {
@@ -148,18 +186,24 @@ async function sendStaffDigests() {
     });
     if (pending === 0) continue;
 
-    await notifyUser({
-      userId: mentor.userId,
-      type: "GENERAL",
+    await dispatchMultiChannel({
+      dedupKey: `mentor-digest-${mentor.id}-${dateKey}`,
+      channels: ["IN_APP", "EMAIL"],
+      recipient: {
+        id: mentor.userId,
+        userId: mentor.userId,
+        name: mentor.user.name,
+        email: mentor.user.email,
+        mobile: mentor.mobile,
+        role: "MENTOR",
+        whatsappConsent: mentor.user.whatsappConsent,
+      },
       title: "Weekly reviews pending",
       body: `${pending} weekly submission${pending === 1 ? "" : "s"} awaiting your review.`,
       link: "/mentor/weekly-reviews",
-    });
-
-    sendTemplate("pendingReviews", mentor.user.email, {
-      name: mentor.user.name,
-      count: pending,
-      link: `${env.appBaseUrl}/mentor/weekly-reviews`,
+      emailTemplate: "pendingReviews",
+      emailData: { count: pending },
+      metadata: { notificationType: "GENERAL" },
     });
     result.mentorDigests += 1;
   }
@@ -171,18 +215,24 @@ async function sendStaffDigests() {
     });
     if (atRisk === 0) continue;
 
-    await notifyUser({
-      userId: f.userId,
-      type: "PROJECT_AT_RISK",
+    await dispatchMultiChannel({
+      dedupKey: `faculty-digest-${f.id}-${dateKey}`,
+      channels: ["IN_APP", "EMAIL"],
+      recipient: {
+        id: f.userId,
+        userId: f.userId,
+        name: f.user.name,
+        email: f.user.email,
+        mobile: f.mobile,
+        role: "FACULTY",
+        whatsappConsent: f.user.whatsappConsent,
+      },
       title: "Projects need attention",
       body: `${atRisk} of your projects ${atRisk === 1 ? "is" : "are"} at risk or delayed.`,
       link: "/faculty/projects?status=AT_RISK",
-    });
-
-    sendTemplate("atRiskDigest", f.user.email, {
-      name: f.user.name,
-      count: atRisk,
-      link: `${env.appBaseUrl}/faculty/projects?status=AT_RISK`,
+      emailTemplate: "atRiskDigest",
+      emailData: { count: atRisk },
+      metadata: { notificationType: "PROJECT_AT_RISK" },
     });
     result.facultyDigests += 1;
   }
@@ -191,16 +241,21 @@ async function sendStaffDigests() {
 }
 
 /**
- * Send milestone deadline reminders for deadlines arriving within the next 48 hours.
+ * Send milestone deadline reminders for deadlines arriving within configured hours (default 48h).
  */
 async function sendMilestoneDeadlineReminders() {
+  const cfg = await getReminderSettings();
+  if (!cfg.REMINDER_MILESTONES_ENABLED) {
+    return { milestoneRemindersSent: 0, skipped: "Milestone reminders disabled" };
+  }
+
   const now = new Date();
-  const in48h = new Date(now.getTime() + 48 * 60 * 60 * 1000);
+  const windowEnd = new Date(now.getTime() + cfg.MILESTONE_REMINDER_HOURS * 60 * 60 * 1000);
 
   const upcomingMilestones = await prisma.milestone.findMany({
     where: {
       status: { not: "APPROVED" },
-      endDate: { gte: now, lte: in48h },
+      endDate: { gte: now, lte: windowEnd },
       reminderSentAt: null,
     },
     include: {
@@ -220,7 +275,7 @@ async function sendMilestoneDeadlineReminders() {
 
     for (const member of ms.project.members) {
       await dispatchMultiChannel({
-        dedupKey: `milestone-deadline-48h-${ms.id}-${member.student.id}`,
+        dedupKey: `milestone-deadline-${ms.endDate.getTime()}-${ms.id}-${member.student.id}`,
         channels: ["IN_APP", "EMAIL", "WHATSAPP"],
         recipient: {
           id: member.student.id,
@@ -228,12 +283,24 @@ async function sendMilestoneDeadlineReminders() {
           name: member.student.name,
           email: member.student.email,
           mobile: member.student.mobile,
+          whatsappConsent: member.student.whatsappConsent,
           isStudent: true,
         },
         title: "Deadline Approaching: Project Milestone",
         body: `Milestone "${ms.title}" for "${ms.project.title}" is due on ${formattedDate}. Please submit your progress and evidence on time.`,
-        link: `/student/projects/${ms.projectId}`,
-        metadata: { notificationType: "DEADLINE_APPROACHING", milestoneId: ms.id },
+        link: `/student/projects/${ms.projectId}?tab=timeline`,
+        emailTemplate: "milestoneReminder",
+        emailData: {
+          milestoneTitle: ms.title,
+          projectTitle: ms.project.title,
+          dueDateLabel: formattedDate,
+        },
+        metadata: {
+          notificationType: "DEADLINE_APPROACHING",
+          milestoneId: ms.id,
+          eventId: ms.id,
+          projectId: ms.projectId,
+        },
       });
     }
 
@@ -247,35 +314,221 @@ async function sendMilestoneDeadlineReminders() {
   return { milestoneRemindersSent: count };
 }
 
+/**
+ * Send 24-hour and 1-hour reminders before scheduled presentations / project reviews.
+ * Dedup keys include presentation scheduledAt timestamp so reschedules trigger cleanly.
+ */
+async function sendUpcomingPresentationReminders() {
+  const cfg = await getReminderSettings();
+  const now = new Date();
+  const in24h = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+  const in1h = new Date(now.getTime() + 60 * 60 * 1000);
+
+  let sent24h = 0;
+  let sent1h = 0;
+
+  if (cfg.REMINDER_24H_ENABLED) {
+    const due24h = await prisma.presentation.findMany({
+      where: {
+        scheduledAt: { gte: now, lte: in24h },
+        reminder24hSentAt: null,
+      },
+      include: {
+        project: {
+          include: {
+            members: { include: { student: true } },
+            faculty: { include: { user: true } },
+            mentor: { include: { user: true } },
+          },
+        },
+      },
+    });
+
+    for (const pres of due24h) {
+      const tz = pres.timeZone || "Asia/Kolkata";
+      const whenLabel = new Date(pres.scheduledAt).toLocaleString("en-IN", { timeZone: tz });
+      const ts = new Date(pres.scheduledAt).getTime();
+
+      const recipients = [
+        ...pres.project.members.map((m) => ({
+          ...m.student,
+          studentId: m.student.id,
+          isStudent: true,
+        })),
+        ...(pres.project.faculty?.user
+          ? [{
+              id: pres.project.faculty.userId,
+              userId: pres.project.faculty.userId,
+              name: pres.project.faculty.user.name,
+              email: pres.project.faculty.user.email,
+              mobile: pres.project.faculty.mobile,
+              role: "FACULTY",
+              whatsappConsent: pres.project.faculty.user.whatsappConsent,
+            }]
+          : []),
+      ];
+
+      for (const r of recipients) {
+        await dispatchMultiChannel({
+          dedupKey: `presentation-reminder-24h-${pres.id}-${ts}-${r.id}`,
+          channels: ["IN_APP", "EMAIL"],
+          recipient: r,
+          title: `24h Reminder: ${pres.title}`,
+          body: `Project review "${pres.title}" for "${pres.project.title}" is scheduled in ~24 hours (${whenLabel})${pres.venue ? ` at ${pres.venue}` : ""}.`,
+          link: `/projects/${pres.projectId}?tab=presentation`,
+          emailTemplate: "presentationEvent",
+          emailData: {
+            title: pres.title,
+            projectTitle: pres.project.title,
+            scheduledAtLabel: whenLabel,
+            venue: pres.venue,
+            actionLabel: "24-Hour Reminder",
+          },
+          metadata: {
+            notificationType: "PRESENTATION_REMINDER",
+            presentationId: pres.id,
+            eventId: pres.id,
+            projectId: pres.projectId,
+          },
+        });
+      }
+
+      await prisma.presentation.update({
+        where: { id: pres.id },
+        data: { reminder24hSentAt: new Date() },
+      });
+      sent24h += 1;
+    }
+  }
+
+  if (cfg.REMINDER_1H_ENABLED) {
+    const due1h = await prisma.presentation.findMany({
+      where: {
+        scheduledAt: { gte: now, lte: in1h },
+        reminder1hSentAt: null,
+      },
+      include: {
+        project: {
+          include: {
+            members: { include: { student: true } },
+            faculty: { include: { user: true } },
+          },
+        },
+      },
+    });
+
+    for (const pres of due1h) {
+      const tz = pres.timeZone || "Asia/Kolkata";
+      const whenLabel = new Date(pres.scheduledAt).toLocaleString("en-IN", { timeZone: tz });
+      const ts = new Date(pres.scheduledAt).getTime();
+
+      const recipients = [
+        ...pres.project.members.map((m) => ({
+          ...m.student,
+          studentId: m.student.id,
+          isStudent: true,
+        })),
+        ...(pres.project.faculty?.user
+          ? [{
+              id: pres.project.faculty.userId,
+              userId: pres.project.faculty.userId,
+              name: pres.project.faculty.user.name,
+              email: pres.project.faculty.user.email,
+              mobile: pres.project.faculty.mobile,
+              role: "FACULTY",
+              whatsappConsent: pres.project.faculty.user.whatsappConsent,
+            }]
+          : []),
+      ];
+
+      for (const r of recipients) {
+        await dispatchMultiChannel({
+          dedupKey: `presentation-reminder-1h-${pres.id}-${ts}-${r.id}`,
+          channels: ["IN_APP", "EMAIL"],
+          recipient: r,
+          title: `1h Reminder: ${pres.title}`,
+          body: `Project review "${pres.title}" for "${pres.project.title}" starts within 1 hour (${whenLabel})${pres.venue ? ` at ${pres.venue}` : ""}.`,
+          link: `/projects/${pres.projectId}?tab=presentation`,
+          emailTemplate: "presentationEvent",
+          emailData: {
+            title: pres.title,
+            projectTitle: pres.project.title,
+            scheduledAtLabel: whenLabel,
+            venue: pres.venue,
+            actionLabel: "1-Hour Reminder",
+          },
+          metadata: {
+            notificationType: "PRESENTATION_REMINDER",
+            presentationId: pres.id,
+            eventId: pres.id,
+            projectId: pres.projectId,
+          },
+        });
+      }
+
+      await prisma.presentation.update({
+        where: { id: pres.id },
+        data: { reminder1hSentAt: new Date() },
+      });
+      sent1h += 1;
+    }
+  }
+
+  return { sent24h, sent1h };
+}
+
+/**
+ * Frequent reminder & retry sweep (24h/1h presentations, 24h/1h meetings, milestone deadlines, failed retries).
+ */
+async function runReminderSweep() {
+  const cfg = await getReminderSettings();
+  const milestoneReminders = await sendMilestoneDeadlineReminders().catch(() => ({ milestoneRemindersSent: 0 }));
+  const presentationReminders = await sendUpcomingPresentationReminders().catch(() => ({ sent24h: 0, sent1h: 0 }));
+
+  let meetingReminders = { remindersSent: 0, reminders1hSent: 0 };
+  if (cfg.REMINDER_MEETINGS_ENABLED) {
+    const { sendUpcomingMeetingReminders } = require("../controllers/meeting.controller");
+    meetingReminders = await sendUpcomingMeetingReminders(cfg).catch(() => ({
+      remindersSent: 0,
+      reminders1hSent: 0,
+    }));
+  }
+
+  const retries = await processFailedRetries().catch(() => ({ scanned: 0, retried: 0, succeeded: 0 }));
+
+  return {
+    ...milestoneReminders,
+    presentationReminders24h: presentationReminders.sent24h,
+    presentationReminders1h: presentationReminders.sent1h,
+    meetingReminders24h: meetingReminders.remindersSent,
+    meetingReminders1h: meetingReminders.reminders1hSent || 0,
+    retries,
+    ranAt: new Date().toISOString(),
+  };
+}
+
 /** Run everything — used by the daily timer and the admin trigger. */
 async function runDailyMonitor() {
   const sweep = await sweepProjects();
   const digests = await sendStaffDigests();
-  const milestoneReminders = await sendMilestoneDeadlineReminders();
-  
-  // Lazy require to avoid circular dependency
-  const { sendUpcomingMeetingReminders } = require("../controllers/meeting.controller");
-  const meetingReminders = await sendUpcomingMeetingReminders().catch(() => ({ remindersSent: 0 }));
+  const reminders = await runReminderSweep();
 
   return {
     ...sweep,
     ...digests,
-    ...milestoneReminders,
-    meetingRemindersSent: meetingReminders.remindersSent,
+    ...reminders,
+    meetingRemindersSent: reminders.meetingReminders24h,
     ranAt: new Date().toISOString(),
   };
 }
 
 /**
- * Start the in-process daily timer. Deliberately simple: for a single-instance
- * deployment this is enough, and it avoids adding a scheduler dependency. If
- * SAPMS is ever run multi-instance, move this to an external cron hitting
- * POST /api/analytics/run-monitor instead.
+ * Start the in-process daily monitor and 15-minute reminder sweep timers.
  */
 function startMonitorSchedule() {
   const DAY = 24 * 60 * 60 * 1000;
+  const REMINDER_INTERVAL = Math.max(1, env.reminders.pollMinutes || 15) * 60 * 1000;
 
-  // First pass shortly after boot so a fresh deploy reflects reality quickly.
   const bootTimer = setTimeout(() => {
     runDailyMonitor().catch((err) => console.error("Risk monitor failed:", err.message));
   }, 60 * 1000);
@@ -284,13 +537,18 @@ function startMonitorSchedule() {
     runDailyMonitor().catch((err) => console.error("Risk monitor failed:", err.message));
   }, DAY);
 
-  // Don't hold the process open during tests or a graceful shutdown.
+  const reminderTimer = setInterval(() => {
+    runReminderSweep().catch((err) => console.error("Reminder sweep failed:", err.message));
+  }, REMINDER_INTERVAL);
+
   bootTimer.unref?.();
   dailyTimer.unref?.();
+  reminderTimer.unref?.();
 
   return () => {
     clearTimeout(bootTimer);
     clearInterval(dailyTimer);
+    clearInterval(reminderTimer);
   };
 }
 
@@ -299,7 +557,10 @@ module.exports = {
   sendWeeklyReminders,
   sendStaffDigests,
   sendMilestoneDeadlineReminders,
+  sendUpcomingPresentationReminders,
+  runReminderSweep,
   runDailyMonitor,
   startMonitorSchedule,
   weekFromStartDate,
+  getReminderSettings,
 };

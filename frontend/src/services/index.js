@@ -162,6 +162,11 @@ export const notificationApi = {
   list: () => api.get("/notifications"),
   unreadCount: () => api.get("/notifications/unread-count"),
   markRead: (ids) => api.post("/notifications/mark-read", { ids }),
+  deliveries: (params) => api.get("/notifications/deliveries", { params }),
+  retryDelivery: (id, data) => api.post(`/notifications/deliveries/${id}/retry`, data),
+  retryAllFailed: () => api.post("/notifications/deliveries/retry-failed"),
+  runReminders: () => api.post("/notifications/reminders/run"),
+  sendAnnouncement: (data) => api.post("/notifications/announcements", data),
 };
 
 // ── Chat ──────────────────────────────────────────────────────────────────
@@ -203,15 +208,29 @@ export const presentationApi = {
 // ── Evaluation ────────────────────────────────────────────────────────────
 export const evaluationApi = {
   list: (params) => api.get("/evaluations", { params }),
-  forProject: (projectId) => api.get(`/evaluations/project/${projectId}`),
+  forProject: (projectId, reviewType) =>
+    api.get(`/evaluations/project/${projectId}`, {
+      params: reviewType ? { reviewType } : undefined,
+    }),
   submit: (projectId, data) => api.post(`/evaluations/project/${projectId}`, data),
-  getCriteria: (subjectId) => api.get(`/evaluations/criteria/${subjectId}`),
-  upsertCriteria: (subjectId, criteria) =>
-    api.put(`/evaluations/criteria/${subjectId}`, { criteria }),
-  downloadStudentPdf: (projectId, studentId) =>
-    downloadFile(`/evaluations/project/${projectId}/student/${studentId}/pdf`, { fallbackName: `evaluation-${studentId}.pdf` }),
-  downloadProjectPdf: (projectId) =>
-    downloadFile(`/evaluations/project/${projectId}/pdf`, { fallbackName: `project-evaluation-${projectId}.pdf` }),
+  updatePrivateFeedback: (projectId, studentId, data) =>
+    api.patch(`/evaluations/project/${projectId}/student/${studentId}/feedback`, data),
+  getCriteria: (subjectId, reviewType) =>
+    api.get(`/evaluations/criteria/${subjectId}`, {
+      params: reviewType ? { reviewType } : undefined,
+    }),
+  upsertCriteria: (subjectId, criteria, reviewType) =>
+    api.put(`/evaluations/criteria/${subjectId}`, { criteria, reviewType }),
+  downloadStudentPdf: (projectId, studentId, reviewType) =>
+    downloadFile(`/evaluations/project/${projectId}/student/${studentId}/pdf`, {
+      params: reviewType ? { reviewType } : undefined,
+      fallbackName: `evaluation-${(reviewType || "FINAL_REVIEW").toLowerCase()}-${studentId}.pdf`,
+    }),
+  downloadProjectPdf: (projectId, reviewType) =>
+    downloadFile(`/evaluations/project/${projectId}/pdf`, {
+      params: reviewType ? { reviewType } : undefined,
+      fallbackName: `project-evaluation-${(reviewType || "FINAL_REVIEW").toLowerCase()}-${projectId}.pdf`,
+    }),
   shareStudentResult: (projectId, studentId, data) =>
     api.post(`/evaluations/project/${projectId}/student/${studentId}/share`, data),
 };

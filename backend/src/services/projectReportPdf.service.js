@@ -2,8 +2,18 @@ const PDFDocument = require("pdfkit");
 
 /**
  * Generates an official, beautifully styled Academic Project Evaluation & Completion Report PDF.
+ * Accepts either a single evaluation object or an array of review-wise evaluations.
  */
-function generateProjectReportPdf(project, evaluation) {
+function generateProjectReportPdf(project, evaluationOrList) {
+  const evaluations = Array.isArray(evaluationOrList)
+    ? evaluationOrList
+    : evaluationOrList
+      ? [evaluationOrList]
+      : [];
+  const evaluation =
+    evaluations.find((e) => e.reviewType === "FINAL_REVIEW") ||
+    evaluations[evaluations.length - 1] ||
+    null;
   return new Promise((resolve, reject) => {
     try {
       const doc = new PDFDocument({

@@ -7,7 +7,7 @@ const { scopeProjectWhere } = require("../services/access.service");
 const { logActivity } = require("../services/activityLog.service");
 
 /** Reports whose rows are projects, and therefore need caller scoping. */
-const PROJECT_SCOPED = new Set(["overall-projects", "delayed", "weekly-submissions"]);
+const PROJECT_SCOPED = new Set(["overall-projects", "delayed", "weekly-submissions", "evaluations"]);
 
 /** Reports only an admin may run, because they span the whole department. */
 const ADMIN_ONLY = new Set(["faculty", "mentors", "domains", "student-progress", "subjects"]);
@@ -20,7 +20,7 @@ const listReports = asyncHandler(async (req, res) => {
 
 /** Resolve query filters plus any scope the caller's role implies. */
 async function resolveFilters(req, key) {
-  const { academicYearId, subjectId, domainId, facultyId, mentorId, status, projectId } = req.query;
+  const { academicYearId, subjectId, domainId, facultyId, mentorId, status, projectId, reviewType } = req.query;
 
   const filters = {
     ...(academicYearId && { academicYearId }),
@@ -30,10 +30,12 @@ async function resolveFilters(req, key) {
     ...(mentorId && { mentorId }),
     ...(status && { status }),
     ...(projectId && { projectId }),
+    ...(reviewType && { reviewType }),
   };
 
   if (PROJECT_SCOPED.has(key) && req.user.role !== "ADMIN") {
     filters.scope = await scopeProjectWhere(req.user);
+    filters.callerRole = req.user.role;
   }
 
   // Decorate the subtitle with human-readable filter labels.
@@ -50,6 +52,9 @@ async function resolveFilters(req, key) {
 }
 
 function assertAllowed(user, key) {
+  if (user.role === "STUDENT") {
+    throw ApiError.forbidden("Students are not authorized to access reports.");
+  }
   if (ADMIN_ONLY.has(key) && user.role !== "ADMIN") {
     throw ApiError.forbidden("This report is available to administrators only.");
   }

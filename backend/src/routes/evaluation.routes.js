@@ -6,6 +6,7 @@ const {
   getEvaluations,
   getProjectEvaluation,
   submitEvaluation,
+  updateStudentPrivateFeedback,
   getCriteria,
   upsertCriteria,
   getStudentEvaluationPdf,
@@ -38,6 +39,14 @@ router.post(
 // Official PDF Reports
 router.get("/project/:projectId/pdf", getProjectEvaluationPdf);
 router.get("/project/:projectId/student/:studentId/pdf", getStudentEvaluationPdf);
+
+// Private student feedback (with audit history & targeted notification)
+router.patch(
+  "/project/:projectId/student/:studentId/feedback",
+  authorize("ADMIN", "FACULTY"),
+  validate(schemas.privateFeedback),
+  updateStudentPrivateFeedback
+);
 
 // Share result via email / generate WhatsApp link
 router.post(

@@ -191,11 +191,13 @@ function generateStudentEvaluationPdf(data) {
 
     const pageWidth = doc.page.width - 80;
 
+    const reviewTitle = data.reviewLabel ? `${data.reviewLabel.toUpperCase()} — ` : "";
+
     // Header Band
     doc.rect(0, 0, doc.page.width, 70).fill(NAVY);
     doc.fillColor("#ffffff").fontSize(18).font("Helvetica-Bold").text("SAPMS", 40, 18);
     doc.fillColor("#a78bfa").fontSize(9).font("Helvetica").text("Smart Academic Project Management System · ICT Department", 40, 42);
-    doc.fillColor("#ffffff").fontSize(12).font("Helvetica-Bold").text("INDIVIDUAL EVALUATION REPORT", 40, 24, { width: pageWidth, align: "right" });
+    doc.fillColor("#ffffff").fontSize(11).font("Helvetica-Bold").text(`${reviewTitle}INDIVIDUAL EVALUATION REPORT`, 40, 24, { width: pageWidth, align: "right" });
     doc.fillColor("#94a3b8").fontSize(8).font("Helvetica").text(data.isPublished ? "Official Published Result" : "Provisional Draft Assessment", 40, 42, { width: pageWidth, align: "right" });
 
     doc.y = 90;
@@ -285,10 +287,17 @@ function generateStudentEvaluationPdf(data) {
     doc.y = scoreBoxY + 74;
 
     // Remarks
-    if (data.facultyRemarks || data.studentEval?.feedback) {
-      doc.font("Helvetica-Bold").fontSize(9).fillColor(NAVY).text("Feedback & Remarks:", 40, doc.y);
-      doc.font("Helvetica").fontSize(8.5).fillColor("#334155").text(data.studentEval?.feedback || data.facultyRemarks || "Satisfactory work.", 40, doc.y + 12, { width: pageWidth });
-      doc.y += 35;
+    if (data.studentEval?.feedback || data.facultyRemarks) {
+      if (data.studentEval?.feedback) {
+        doc.font("Helvetica-Bold").fontSize(9).fillColor(NAVY).text("Private Faculty Feedback:", 40, doc.y);
+        doc.font("Helvetica").fontSize(8.5).fillColor("#334155").text(data.studentEval.feedback, 40, doc.y + 12, { width: pageWidth });
+        doc.y += 28;
+      }
+      if (data.facultyRemarks) {
+        doc.font("Helvetica-Bold").fontSize(9).fillColor(NAVY).text("Overall Faculty Remarks:", 40, doc.y);
+        doc.font("Helvetica").fontSize(8.5).fillColor("#334155").text(data.facultyRemarks, 40, doc.y + 12, { width: pageWidth });
+        doc.y += 28;
+      }
     }
 
     // Signatures
@@ -323,12 +332,14 @@ function generateProjectEvaluationPdf(data) {
 
     const pageWidth = doc.page.width - 80;
 
+    const reviewTitle = data.reviewLabel ? `${data.reviewLabel.toUpperCase()} — ` : "";
+
     // Header Band
     doc.rect(0, 0, doc.page.width, 70).fill(NAVY);
     doc.fillColor("#ffffff").fontSize(18).font("Helvetica-Bold").text("SAPMS", 40, 18);
     doc.fillColor("#a78bfa").fontSize(9).font("Helvetica").text("Smart Academic Project Management System · ICT Department", 40, 42);
-    doc.fillColor("#ffffff").fontSize(12).font("Helvetica-Bold").text("PROJECT EVALUATION REPORT", 40, 24, { width: pageWidth, align: "right" });
-    doc.fillColor("#94a3b8").fontSize(8).font("Helvetica").text(data.isPublished ? "Official Final Evaluation" : "Draft Evaluation", 40, 42, { width: pageWidth, align: "right" });
+    doc.fillColor("#ffffff").fontSize(11).font("Helvetica-Bold").text(`${reviewTitle}PROJECT EVALUATION REPORT`, 40, 24, { width: pageWidth, align: "right" });
+    doc.fillColor("#94a3b8").fontSize(8).font("Helvetica").text(data.isPublished ? "Official Published Evaluation" : "Draft Evaluation", 40, 42, { width: pageWidth, align: "right" });
 
     doc.y = 85;
 

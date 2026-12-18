@@ -1,5 +1,5 @@
 const prisma = require("../config/prisma");
-const { notifyProjectTeam, notifyStudent, notifyUser } = require("./notification.service");
+const { dispatchMultiChannel } = require("./channelNotification.service");
 
 /**
  * Recalculate a project's overall progress based on
@@ -15,6 +15,9 @@ async function calculateProgress(projectId) {
           include: { reviews: true },
         },
         subject: true,
+        members: { include: { student: true } },
+        faculty: { include: { user: true } },
+        mentor: { include: { user: true } },
       },
     });
 
@@ -69,23 +72,69 @@ async function calculateProgress(projectId) {
       data: { progress, status: newStatus },
     });
 
-    // Send at-risk/delayed notifications
-    if (newStatus === "AT_RISK" && project.status !== "AT_RISK") {
-      await notifyProjectTeam({
-        projectId,
-        type: "PROJECT_AT_RISK",
-        title: "Project At Risk",
-        body: `Project "${project.title}" is falling behind schedule.`,
-        link: `/projects/${projectId}`,
-      });
-    } else if (newStatus === "DELAYED" && project.status !== "DELAYED") {
-      await notifyProjectTeam({
-        projectId,
-        type: "PROJECT_DELAYED",
-        title: "Project Delayed",
-        body: `Project "${project.title}" is significantly delayed.`,
-        link: `/projects/${projectId}`,
-      });
+    // Send at-risk/delayed multi-channel notifications
+    if (
+      (newStatus === "AT_RISK" && project.status !== "AT_RISK") ||
+      (newStatus === "DELAYED" && project.status !== "DELAYED")
+    ) {
+      const isDelayed = newStatus === "DELAYED";
+      const notifType = isDelayed ? "PROJECT_DELAYED" : "PROJECT_AT_RISK";
+      const title = isDelayed ? "Project Delayed" : "Project At Risk";
+      const body = isDelayed
+        ? `Project "${project.title}" is significantly behind schedule (${progress}% complete). Immediate action is recommended.`
+        : `Project "${project.title}" is falling behind schedule (${progress}% complete).`;
+      const dateKey = new Date().toISOString().slice(0, 10);
+
+      const recipients = [
+        ...(project.members || []).map((m) => ({
+          id: m.student.id,
+          studentId: m.student.id,
+          name: m.student.name,
+          email: m.student.email,
+          mobile: m.student.mobile,
+          whatsappConsent: m.student.whatsappConsent,
+          isStudent: true,
+          link: `/student/projects/${projectId}`,
+        })),
+        ...(project.faculty?.user
+          ? [{
+              id: project.faculty.userId,
+              userId: project.faculty.userId,
+              name: project.faculty.user.name,
+              email: project.faculty.user.email,
+              mobile: project.faculty.mobile,
+              role: "FACULTY",
+              whatsappConsent: project.faculty.user.whatsappConsent,
+              link: `/faculty/projects/${projectId}`,
+            }]
+          : []),
+        ...(project.mentor?.user
+          ? [{
+              id: project.mentor.userId,
+              userId: project.mentor.userId,
+              name: project.mentor.user.name,
+              email: project.mentor.user.email,
+              mobile: project.mentor.mobile,
+              role: "MENTOR",
+              whatsappConsent: project.mentor.user.whatsappConsent,
+              link: `/mentor/projects/${projectId}`,
+            }]
+          : []),
+      ];
+
+      for (const recipient of recipients) {
+        await dispatchMultiChannel({
+          dedupKey: `project-status-${newStatus}-${projectId}-${dateKey}-${recipient.id}`,
+          channels: ["IN_APP", "EMAIL"],
+          recipient,
+          title,
+          body,
+          link: recipient.link,
+          emailTemplate: "statusChange",
+          emailData: { title, message: body },
+          metadata: { notificationType: notifType, projectId },
+        });
+      }
     }
 
     return progress;

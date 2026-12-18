@@ -7,6 +7,12 @@ require("dotenv").config();
  */
 const env = {
   nodeEnv: process.env.NODE_ENV || "development",
+  get isTest() {
+    return (process.env.NODE_ENV || "development") === "test" || process.env.NODE_TEST_CONTEXT !== undefined;
+  },
+  get externalNotificationsDisabled() {
+    return process.env.DISABLE_EXTERNAL_NOTIFICATIONS === "true";
+  },
   port: Number(process.env.PORT || 4000),
 
   databaseUrl: process.env.DATABASE_URL,
@@ -32,8 +38,14 @@ const env = {
     user: process.env.SMTP_USER,
     pass: process.env.SMTP_PASS,
     from: process.env.SMTP_FROM || "SAPMS <no-reply@sapms.edu>",
+    ratePerSecond: Number(process.env.EMAIL_RATE_LIMIT_PER_SEC || 2),
+    dailyLimit: Number(process.env.EMAIL_DAILY_LIMIT || 450),
     get enabled() {
-      return Boolean(process.env.SMTP_HOST && process.env.SMTP_USER);
+      return Boolean(
+        process.env.EMAIL_ENABLED !== "false" &&
+          process.env.SMTP_HOST &&
+          process.env.SMTP_USER
+      );
     },
   },
 
@@ -51,15 +63,23 @@ const env = {
   },
 
   whatsapp: {
+    mode: (process.env.WHATSAPP_MODE || "manual").toLowerCase(), // "manual" | "cloud_api"
+    cloudEnabled: process.env.WHATSAPP_CLOUD_ENABLED === "true",
     phoneNumberId: process.env.WHATSAPP_PHONE_NUMBER_ID,
     accessToken: process.env.WHATSAPP_ACCESS_TOKEN,
     businessAccountId: process.env.WHATSAPP_BUSINESS_ACCOUNT_ID,
+    defaultTemplateLang: process.env.WHATSAPP_TEMPLATE_LANG || "en",
     get enabled() {
       return Boolean(
-        process.env.WHATSAPP_PHONE_NUMBER_ID &&
+        process.env.WHATSAPP_CLOUD_ENABLED === "true" &&
+          process.env.WHATSAPP_PHONE_NUMBER_ID &&
           process.env.WHATSAPP_ACCESS_TOKEN
       );
     },
+  },
+
+  reminders: {
+    pollMinutes: Number(process.env.REMINDER_POLL_MINUTES || 15),
   },
 
   sms: {

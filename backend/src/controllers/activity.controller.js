@@ -72,7 +72,7 @@ const getProjectActivity = asyncHandler(async (req, res) => {
   const project = await getAccessibleProject(req.user, projectId);
   if (!project) throw ApiError.notFound("Project not found or not accessible.");
 
-  const logs = await prisma.activityLog.findMany({
+  const rawLogs = await prisma.activityLog.findMany({
     where: { projectId, ...VISIBLE_USER_RELATION },
     include: {
       user: { select: { id: true, name: true, role: true } },
@@ -81,6 +81,21 @@ const getProjectActivity = asyncHandler(async (req, res) => {
     orderBy: { createdAt: "desc" },
     take: 100,
   });
+
+  // Never leak draft evaluation state or another student's private feedback to student teammates
+  const logs =
+    req.user.role === "STUDENT"
+      ? rawLogs.filter((l) => {
+          if (l.action === "EVALUATION_DRAFT_SAVED") return false;
+          if (l.action === "PRIVATE_FEEDBACK_ADDED" || l.action === "PRIVATE_FEEDBACK_UPDATED") {
+            return l.metadata?.studentId === req.user.id && Boolean(l.metadata?.isPublished);
+          }
+          if (l.action === "EVALUATION_SHARED" && l.metadata?.studentId && l.metadata.studentId !== req.user.id) {
+            return false;
+          }
+          return true;
+        })
+      : rawLogs;
 
   // Student-side actions are logged without a projectId, so pull the ones
   // belonging to this project's members and filter by entity.

@@ -96,13 +96,16 @@ enum PresentationType {
 }
 
 enum NotificationType {
+  IDEA_SUBMITTED
   IDEA_APPROVED
   IDEA_REJECTED
   IDEA_CHANGES_REQUIRED
   MENTOR_ASSIGNED
+  DOCUMENT_UPLOADED
   DOCUMENT_APPROVED
   DOCUMENT_REJECTED
   DOCUMENT_CHANGES_REQUIRED
+  WEEKLY_PROGRESS_SUBMITTED
   WEEKLY_PROGRESS_APPROVED
   WEEKLY_PROGRESS_REJECTED
   WEEKLY_PROGRESS_REMINDER
@@ -110,8 +113,14 @@ enum NotificationType {
   PROJECT_AT_RISK
   PROJECT_DELAYED
   MEETING_SCHEDULED
+  MEETING_RESCHEDULED
+  MEETING_CANCELLED
+  MEETING_REMINDER
   PRESENTATION_SCHEDULED
+  PRESENTATION_REMINDER
   MARKS_PUBLISHED
+  PRIVATE_FEEDBACK
+  ANNOUNCEMENT
   GENERAL
 }
 
@@ -127,6 +136,12 @@ enum CriteriaScope {
   INDIVIDUAL
 }
 
+enum EvaluationReviewType {
+  REVIEW_1
+  REVIEW_2
+  FINAL_REVIEW
+}
+
 enum NotificationChannel {
   IN_APP
   EMAIL
@@ -135,6 +150,7 @@ enum NotificationChannel {
 }
 
 enum DeliveryStatus {
+  QUEUED
   PENDING
   SENT
   FAILED
@@ -155,9 +171,10 @@ model User {
   /// Owner/break-glass account. Signs in and works normally, but is filtered
   /// out of every listing, directory, search result and activity feed so it
   /// never appears in the UI. See utils/visibility.js.
-  isHidden     Boolean  @default(false)
-  profilePhoto String?
-  createdAt    DateTime @default(now())
+  isHidden        Boolean  @default(false)
+  profilePhoto    String?
+  whatsappConsent Boolean  @default(false)
+  createdAt       DateTime @default(now())
   updatedAt    DateTime @updatedAt
 
   faculty  Faculty?
@@ -322,6 +339,7 @@ model Student {
   profilePhoto     String?
   isActive         Boolean      @default(true)
   isActivated      Boolean      @default(false)
+  whatsappConsent  Boolean      @default(false)
   activationToken  String?      @unique
   academicYearId   String
   academicYear     AcademicYear @relation(fields: [academicYearId], references: [id])
@@ -378,7 +396,7 @@ model Project {
   conversations  Conversation[]
   meetings       Meeting[]
   presentations  Presentation[]
-  evaluation     Evaluation?
+  evaluations    Evaluation[]
   activityLogs   ActivityLog[]
 
   @@index([subjectId, academicYearId])
@@ -669,6 +687,7 @@ model Meeting {
   cancelReason      String?
   rescheduleReason  String?
   reminderSentAt    DateTime?
+  reminder1hSentAt  DateTime?
   completedAt       DateTime?
   createdAt         DateTime      @default(now())
 }
@@ -687,9 +706,12 @@ model Presentation {
   scheduledAt  DateTime
   venue        String?
   panelMembers String?
-  type         PresentationType @default(INTERNAL)
-  notes        String?
-  createdAt    DateTime         @default(now())
+  type              PresentationType @default(INTERNAL)
+  notes             String?
+  timeZone          String           @default("Asia/Kolkata")
+  reminder24hSentAt DateTime?
+  reminder1hSentAt  DateTime?
+  createdAt         DateTime         @default(now())
 }
 
 // ─────────────────────────────────────────────
@@ -697,40 +719,47 @@ model Presentation {
 // ─────────────────────────────────────────────
 
 model EvaluationCriteria {
-  id          String        @id @default(uuid())
+  id          String               @id @default(uuid())
   subjectId   String
-  subject     Subject       @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  subject     Subject              @relation(fields: [subjectId], references: [id], onDelete: Cascade)
+  reviewType  EvaluationReviewType @default(FINAL_REVIEW)
   name        String
   description String?
   maxMarks    Float
-  scope       CriteriaScope @default(TEAM)
-  isActive    Boolean       @default(true)
+  scope       CriteriaScope        @default(TEAM)
+  isActive    Boolean              @default(true)
 
   marks        EvaluationMark[]
   studentMarks StudentEvaluationMark[]
 
-  @@unique([subjectId, name])
+  @@unique([subjectId, reviewType, name])
+  @@index([subjectId, reviewType])
 }
 
 model Evaluation {
-  id             String    @id @default(uuid())
-  projectId      String    @unique
-  project        Project   @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  id             String               @id @default(uuid())
+  projectId      String
+  project        Project              @relation(fields: [projectId], references: [id], onDelete: Cascade)
+  reviewType     EvaluationReviewType @default(FINAL_REVIEW)
+  title          String?
   facultyId      String?
-  faculty        Faculty?  @relation(fields: [facultyId], references: [id])
+  faculty        Faculty?             @relation(fields: [facultyId], references: [id])
   totalMarks     Float?
   grade          String?
   facultyRemarks String?
   mentorRemarks  String?
-  isPublished    Boolean   @default(false)
+  isPublished    Boolean              @default(false)
   publishedAt    DateTime?
   publishedById  String?
   completedAt    DateTime?
-  createdAt      DateTime  @default(now())
-  updatedAt      DateTime  @updatedAt
+  createdAt      DateTime             @default(now())
+  updatedAt      DateTime             @updatedAt
 
   marks              EvaluationMark[]
   studentEvaluations StudentEvaluation[]
+
+  @@unique([projectId, reviewType])
+  @@index([projectId])
 }
 
 model EvaluationMark {
@@ -778,17 +807,36 @@ model StudentEvaluationMark {
 
 // Central notification delivery & deduplication log
 model NotificationDelivery {
-  id        String              @id @default(uuid())
-  dedupKey  String              @unique
-  channel   NotificationChannel
-  recipient String
-  status    DeliveryStatus      @default(PENDING)
-  title     String?
-  body      String?
-  error     String?
-  metadata  Json?
-  sentAt    DateTime?
-  createdAt DateTime            @default(now())
+  id                String              @id @default(uuid())
+  dedupKey          String              @unique
+  channel           NotificationChannel
+  recipient         String
+  recipientId       String?
+  recipientName     String?
+  recipientRole     String?
+  notificationType  String?
+  eventId           String?
+  projectId         String?
+  reviewType        String?
+  status            DeliveryStatus      @default(QUEUED)
+  title             String?
+  body              String?
+  link              String?
+  error             String?
+  attempts          Int                 @default(0)
+  maxRetries        Int                 @default(3)
+  lastAttemptAt     DateTime?
+  nextRetryAt       DateTime?
+  providerMessageId String?
+  metadata          Json?
+  sentAt            DateTime?
+  createdAt         DateTime            @default(now())
+  updatedAt         DateTime            @default(now()) @updatedAt
+
+  @@index([status, createdAt])
+  @@index([channel, status])
+  @@index([projectId])
+  @@index([notificationType])
 }
 
 // Institutional settings & rule configurations

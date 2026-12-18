@@ -16,21 +16,26 @@ export default function Evaluations() {
   const basePath = `/${user?.role?.toLowerCase()}/projects`;
 
   const [tab, setTab] = useState("pending");
+  const [reviewFilter, setReviewFilter] = useState("FINAL_REVIEW");
   const [search, setSearch] = useState("");
 
   const { data, loading } = useApiAll(
     {
       projects: () => projectApi.list({ limit: 200 }),
-      evaluations: () => evaluationApi.list(),
+      evaluations: () => evaluationApi.list({ reviewType: reviewFilter }),
     },
-    []
+    [reviewFilter]
   );
 
   const evaluationByProject = useMemo(() => {
     const map = new Map();
-    (data.evaluations || []).forEach((e) => map.set(e.projectId, e));
+    (data.evaluations || []).forEach((e) => {
+      if (e.reviewType === reviewFilter || !map.has(e.projectId)) {
+        map.set(e.projectId, e);
+      }
+    });
     return map;
-  }, [data.evaluations]);
+  }, [data.evaluations, reviewFilter]);
 
   const rows = useMemo(() => {
     const projects = data.projects?.projects || [];
@@ -47,7 +52,7 @@ export default function Evaluations() {
           evaluation,
           maxTotal,
           percentage,
-          isPublished: Boolean(evaluation?.completedAt),
+          isPublished: Boolean(evaluation?.isPublished || evaluation?.completedAt),
         };
       })
       .filter((p) => {
@@ -150,7 +155,7 @@ export default function Evaluations() {
               className="btn btn-secondary btn-sm"
               onClick={(e) => {
                 e.stopPropagation();
-                evaluationApi.downloadProjectPdf(p.id);
+                evaluationApi.downloadProjectPdf(p.id, reviewFilter);
               }}
               title="Download Team Evaluation PDF"
             >
@@ -163,7 +168,7 @@ export default function Evaluations() {
             className="btn btn-secondary btn-sm"
             onClick={(e) => {
               e.stopPropagation();
-              navigate(`${basePath}/${p.id}`);
+              navigate(`${basePath}/${p.id}?tab=evaluation&review=${reviewFilter}`);
             }}
           >
             {p.isPublished ? <Eye size={13} /> : <Award size={13} />}
@@ -192,8 +197,24 @@ export default function Evaluations() {
         ]}
       />
 
-      <div className="toolbar">
+      <div className="toolbar" style={{ flexWrap: "wrap", gap: 10 }}>
         <SearchBar value={search} onChange={setSearch} placeholder="Search project or student…" />
+        <div className="flex gap-2">
+          {[
+            { key: "REVIEW_1", label: "Review 1" },
+            { key: "REVIEW_2", label: "Review 2" },
+            { key: "FINAL_REVIEW", label: "Final Review" },
+          ].map((r) => (
+            <button
+              key={r.key}
+              type="button"
+              className={`btn btn-sm ${reviewFilter === r.key ? "btn-primary" : "btn-secondary"}`}
+              onClick={() => setReviewFilter(r.key)}
+            >
+              {r.label}
+            </button>
+          ))}
+        </div>
       </div>
 
       <DataTable
