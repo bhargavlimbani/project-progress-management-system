@@ -603,10 +603,10 @@ function InstitutionalRulesCard() {
         </div>
         <div>
           <h3 style={{ fontSize: "1rem", fontWeight: 700, marginBottom: 3 }}>
-            Institutional Rules & Optional Attendance
+            Attendance Tracking &amp; Institutional Idea Rules
           </h3>
           <p style={{ fontSize: "0.8125rem", color: "var(--slate-400)", lineHeight: 1.6 }}>
-            Configure whether attendance is tracked for students. When disabled (default), all attendance checks are bypassed and project idea submissions are completely unblocked.
+            Attendance tracking is optional by default. Disabling attendance tracking never deletes historical attendance records and keeps project idea submissions unblocked.
           </p>
         </div>
       </div>
@@ -617,25 +617,37 @@ function InstitutionalRulesCard() {
             <input
               type="checkbox"
               checked={isAttendanceEnabled}
-              onChange={(e) =>
+              onChange={(e) => {
+                const enabled = e.target.checked;
                 setSettings((s) => ({
                   ...s,
-                  ATTENDANCE_ENABLED: e.target.checked ? "true" : "false",
-                }))
-              }
+                  ATTENDANCE_ENABLED: enabled ? "true" : "false",
+                  ...(enabled &&
+                  s.DAILY_ATTENDANCE_ENABLED !== "true" &&
+                  s.PROJECT_ATTENDANCE_ENABLED !== "true"
+                    ? {
+                        DAILY_ATTENDANCE_ENABLED: "true",
+                        PROJECT_ATTENDANCE_ENABLED: "true",
+                      }
+                    : {}),
+                }));
+              }}
               style={{ width: 16, height: 16, accentColor: "var(--purple-500)" }}
             />
-            Enable Attendance Tracking Module
+            Enable Attendance Tracking Module (Master Switch)
           </label>
           <p style={{ fontSize: "0.75rem", color: "var(--slate-500)", marginTop: 4, marginLeft: 24 }}>
             {isAttendanceEnabled
-              ? "Attendance is currently ENABLED. Attendance checks and records will be active."
-              : "Attendance is currently DISABLED. Idea submissions are not blocked by attendance."}
+              ? "Attendance tracking is ACTIVE. Configure Daily/Project tracking, notifications, and optional idea eligibility below."
+              : "Attendance tracking is DISABLED (default). Existing historical records remain preserved for reports & audits, and idea submissions are never blocked."}
           </p>
         </div>
 
         {isAttendanceEnabled && (
           <div style={{ paddingLeft: 24, marginBottom: 16 }}>
+            <div style={{ fontSize: "0.75rem", fontWeight: 700, textTransform: "uppercase", color: "var(--slate-400)", marginBottom: 8 }}>
+              1. Attendance Tracking &amp; Notifications
+            </div>
             <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: 10, marginBottom: 14, fontSize: "0.8125rem" }}>
               {[
                 { key: "DAILY_ATTENDANCE_ENABLED", label: "Daily Subject Attendance Tracking" },
@@ -658,6 +670,9 @@ function InstitutionalRulesCard() {
               ))}
             </div>
 
+            <div style={{ fontSize: "0.75rem", fontWeight: 700, textTransform: "uppercase", color: "var(--slate-400)", marginBottom: 8, marginTop: 12 }}>
+              2. Policy &amp; Optional Mandatory Idea-Submission Rule
+            </div>
             <div className="form-grid">
               <div className="form-group">
                 <label className="form-label" style={{ fontSize: "0.8rem" }}>

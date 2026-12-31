@@ -1,7 +1,11 @@
 const prisma = require("../config/prisma");
-const { scopeProjectWhere } = require("./access.service");
+const ApiError = require("../utils/ApiError");
+const { scopeProjectWhere, getAccessibleProject } = require("./access.service");
 const {
   DEFAULT_TIMEZONE,
+  VALID_ATTENDANCE_STATUSES,
+  VALID_ATTENDANCE_TYPES,
+  PROJECT_ATTENDANCE_TYPES,
   ATTENDANCE_TYPE_LABELS,
   parseIstDateWindow,
   parseIstMonthWindow,
@@ -10,9 +14,70 @@ const {
   computeAttendanceStats,
   loadAttendanceSettings,
   normalizeAttendanceStatus,
+  normalizeAttendanceFilters,
 } = require("../utils/attendanceUtils");
 
 const pctStr = (v) => (v === null || v === undefined ? "No Records" : `${v}%`);
+const REVIEW_ATTENDANCE_TYPES = ["REVIEW_1", "REVIEW_2", "FINAL_REVIEW"];
+const MEETING_ATTENDANCE_TYPES = ["MENTOR_MEETING", "FACULTY_MEETING"];
+const FACULTY_ALLOWED_PROJECT_TYPES = ["REVIEW_1", "REVIEW_2", "FINAL_REVIEW", "FACULTY_MEETING"];
+const VALID_REPORT_TYPES = ["daily", "monthly", "subject", "student", "project", "review", "meeting"];
+
+/**
+ * Validate parent-child academic filter relationships:
+ * AcademicYear -> Semester -> Subject -> Project.
+ * Rejects mismatched hierarchy combinations cleanly with 400 Bad Request.
+ */
+async function validateFilterHierarchy(filters = {}) {
+  const { academicYearId, semesterId, subjectId, projectId } = filters;
+
+  if (semesterId) {
+    const sem = await prisma.semester.findUnique({
+      where: { id: semesterId },
+      select: { id: true, academicYearId: true },
+    });
+    if (!sem) throw ApiError.badRequest("Selected semester does not exist.");
+    if (academicYearId && sem.academicYearId !== academicYearId) {
+      throw ApiError.badRequest("Selected semester does not belong to the selected academic year.");
+    }
+  }
+
+  if (subjectId) {
+    const sub = await prisma.subject.findUnique({
+      where: { id: subjectId },
+      select: { id: true, academicYearId: true, semesterId: true },
+    });
+    if (!sub) throw ApiError.badRequest("Selected subject does not exist.");
+    if (academicYearId && sub.academicYearId !== academicYearId) {
+      throw ApiError.badRequest("Selected subject does not belong to the selected academic year.");
+    }
+    if (semesterId && sub.semesterId !== semesterId) {
+      throw ApiError.badRequest("Selected subject does not belong to the selected semester.");
+    }
+  }
+
+  if (projectId) {
+    const proj = await prisma.project.findUnique({
+      where: { id: projectId },
+      select: {
+        id: true,
+        academicYearId: true,
+        subjectId: true,
+        subject: { select: { semesterId: true } },
+      },
+    });
+    if (!proj) throw ApiError.badRequest("Selected project does not exist.");
+    if (academicYearId && proj.academicYearId !== academicYearId) {
+      throw ApiError.badRequest("Selected project does not belong to the selected academic year.");
+    }
+    if (semesterId && proj.subject?.semesterId !== semesterId) {
+      throw ApiError.badRequest("Selected project does not belong to the selected semester.");
+    }
+    if (subjectId && proj.subjectId !== subjectId) {
+      throw ApiError.badRequest("Selected project does not belong to the selected subject.");
+    }
+  }
+}
 
 /**
  * Resolve role-scoped filters for daily and project attendance queries so
@@ -23,7 +88,21 @@ async function buildScopedFilters(user, filters = {}) {
   let allowedSubjectIds = null;
   let projectScope = {};
   let forcedStudentId = filters.studentId || null;
-  let mentorMeetingsOnly = false;
+  const mentorMeetingsOnly = role === "MENTOR";
+  const facultyNoMentorMeetings = role === "FACULTY";
+
+  if (filters.attendanceType && filters.attendanceType !== "ALL" && !VALID_ATTENDANCE_TYPES.includes(filters.attendanceType)) {
+    throw ApiError.badRequest(`Invalid attendanceType filter: ${filters.attendanceType}`);
+  }
+  if (filters.status && !VALID_ATTENDANCE_STATUSES.includes(String(filters.status).toUpperCase())) {
+    throw ApiError.badRequest(`Invalid status filter: ${filters.status}`);
+  }
+  if (filters.projectId && role !== "ADMIN") {
+    const accessibleProj = await getAccessibleProject(user, filters.projectId);
+    if (!accessibleProj) {
+      throw ApiError.forbidden("You are not authorized to access reports for the selected project.");
+    }
+  }
 
   if (role === "STUDENT") {
     forcedStudentId = userId;
@@ -37,19 +116,19 @@ async function buildScopedFilters(user, filters = {}) {
     projectScope = await scopeProjectWhere(user);
   } else if (role === "MENTOR") {
     allowedSubjectIds = []; // Mentors cannot access daily subject attendance reports
-    mentorMeetingsOnly = true;
     projectScope = await scopeProjectWhere(user);
   }
 
   // Build daily where clause
   const dailyWhere = {};
   if (forcedStudentId) dailyWhere.studentId = forcedStudentId;
+  if (filters.status) dailyWhere.status = String(filters.status).toUpperCase();
 
   if (role === "MENTOR") {
     dailyWhere.id = "__none__";
   } else if (filters.subjectId) {
     if (allowedSubjectIds && !allowedSubjectIds.includes(filters.subjectId)) {
-      dailyWhere.id = "__none__";
+      throw ApiError.forbidden("You can only access daily attendance reports for your assigned subjects.");
     } else {
       dailyWhere.subjectId = filters.subjectId;
     }
@@ -64,27 +143,28 @@ async function buildScopedFilters(user, filters = {}) {
     dailyWhere.subject = subjectFilter;
   }
 
-  // Date / Month range for daily
+  // Date / Month range for daily (validate non-empty inputs cleanly)
   const dateFilter = {};
   if (filters.month) {
     const mw = parseIstMonthWindow(filters.month);
-    if (mw) {
-      dateFilter.gte = mw.start;
-      dateFilter.lt = mw.end;
-    }
+    if (!mw) throw ApiError.badRequest("Invalid month filter. Expected YYYY-MM.");
+    dateFilter.gte = mw.start;
+    dateFilter.lt = mw.end;
   } else {
     if (filters.startDate) {
       const w = parseIstDateWindow(filters.startDate);
-      if (w) dateFilter.gte = w.dayStart;
+      if (!w) throw ApiError.badRequest("Invalid startDate filter. Expected YYYY-MM-DD.");
+      dateFilter.gte = w.dayStart;
     }
     if (filters.endDate) {
       const w = parseIstDateWindow(filters.endDate);
-      if (w) dateFilter.lt = w.dayEnd;
+      if (!w) throw ApiError.badRequest("Invalid endDate filter. Expected YYYY-MM-DD.");
+      dateFilter.lt = w.dayEnd;
     }
   }
   if (Object.keys(dateFilter).length) dailyWhere.date = dateFilter;
 
-  // Build project attendance where clause
+  // Build project attendance where clause (role restrictions applied BEFORE subsequent filters so filters can never widen access)
   const projectWhere = {
     project: projectScope,
   };
@@ -92,14 +172,43 @@ async function buildScopedFilters(user, filters = {}) {
   if (filters.projectId) projectWhere.projectId = filters.projectId;
   if (filters.subjectId) projectWhere.subjectId = filters.subjectId;
   if (Object.keys(subjectFilter).length) projectWhere.subject = subjectFilter;
+  if (filters.status) projectWhere.status = String(filters.status).toUpperCase();
+
   if (mentorMeetingsOnly) {
+    if (filters.attendanceType && filters.attendanceType !== "ALL" && filters.attendanceType !== "MENTOR_MEETING") {
+      throw ApiError.forbidden("Mentors can only view Mentor Meeting attendance reports.");
+    }
     projectWhere.attendanceType = "MENTOR_MEETING";
-  } else if (filters.attendanceType && filters.attendanceType !== "ALL") {
+  } else if (facultyNoMentorMeetings) {
+    if (filters.attendanceType === "MENTOR_MEETING") {
+      throw ApiError.forbidden("Faculty cannot access Mentor Meeting attendance reports.");
+    }
+    if (
+      filters.attendanceType &&
+      filters.attendanceType !== "ALL" &&
+      FACULTY_ALLOWED_PROJECT_TYPES.includes(filters.attendanceType)
+    ) {
+      projectWhere.attendanceType = filters.attendanceType;
+    } else {
+      projectWhere.attendanceType = { in: FACULTY_ALLOWED_PROJECT_TYPES };
+    }
+  } else if (
+    filters.attendanceType &&
+    filters.attendanceType !== "ALL" &&
+    PROJECT_ATTENDANCE_TYPES.includes(filters.attendanceType)
+  ) {
     projectWhere.attendanceType = filters.attendanceType;
   }
+
   if (Object.keys(dateFilter).length) projectWhere.sessionAt = dateFilter;
 
-  return { dailyWhere, projectWhere, forcedStudentId };
+  return {
+    dailyWhere,
+    projectWhere,
+    forcedStudentId,
+    mentorMeetingsOnly,
+    facultyNoMentorMeetings,
+  };
 }
 
 function buildSubtitle(filters = {}) {
@@ -111,14 +220,30 @@ function buildSubtitle(filters = {}) {
   return parts.join("  ·  ");
 }
 
-async function generateAttendanceReport(reportType, user, filters = {}) {
+async function generateAttendanceReport(reportType, user, rawFilters = {}) {
+  const filters = normalizeAttendanceFilters(rawFilters);
+  await validateFilterHierarchy(filters);
+
   const type = String(reportType || "daily").toLowerCase();
+  if (!VALID_REPORT_TYPES.includes(type)) {
+    throw ApiError.badRequest(`Unsupported reportType: ${reportType}`);
+  }
+  if (user.role === "MENTOR" && ["daily", "monthly", "subject", "review"].includes(type)) {
+    throw ApiError.forbidden("Mentors can only access meeting attendance and assigned project/student reports.");
+  }
+
   const cfg = await loadAttendanceSettings(prisma);
   const leavePolicy = cfg.ATTENDANCE_LEAVE_POLICY;
-  const { dailyWhere, projectWhere, forcedStudentId } = await buildScopedFilters(user, filters);
+  const {
+    dailyWhere,
+    projectWhere,
+    forcedStudentId,
+    mentorMeetingsOnly,
+    facultyNoMentorMeetings,
+  } = await buildScopedFilters(user, filters);
   const subtitle = buildSubtitle(filters);
 
-  // If projectId filter is specified on daily report and caller didn't filter out daily, scope students to project members
+  // If projectId filter is specified on daily report, scope students to project members
   if (filters.projectId && type === "daily") {
     const members = await prisma.projectMember.findMany({
       where: { projectId: filters.projectId },
@@ -140,7 +265,6 @@ async function generateAttendanceReport(reportType, user, filters = {}) {
         recordedBy: { select: { name: true } },
       },
       orderBy: [{ date: "desc" }, { student: { enrollmentNumber: "asc" } }],
-      take: 2000,
     });
 
     const stats = computeAttendanceStats(records, leavePolicy);
@@ -183,7 +307,6 @@ async function generateAttendanceReport(reportType, user, filters = {}) {
         student: { select: { id: true, name: true, enrollmentNumber: true } },
         subject: { select: { id: true, name: true, code: true } },
       },
-      take: 5000,
     });
 
     const byStudentSubject = new Map();
@@ -241,7 +364,6 @@ async function generateAttendanceReport(reportType, user, filters = {}) {
     const records = await prisma.attendanceRecord.findMany({
       where: dailyWhere,
       include: { subject: { select: { id: true, name: true, code: true } } },
-      take: 10000,
     });
 
     const bySubject = new Map();
@@ -288,28 +410,36 @@ async function generateAttendanceReport(reportType, user, filters = {}) {
 
   // 4. Individual student report (combines daily and project rows transparently in separate type column)
   if (type === "student") {
+    const filterType = filters.attendanceType;
+    const includeDailyForStudent =
+      user.role !== "MENTOR" && (!filterType || filterType === "ALL" || filterType === "DAILY");
+    const includeProjectForStudent =
+      !filterType || filterType === "ALL" || PROJECT_ATTENDANCE_TYPES.includes(filterType);
+
     const [daily, project] = await Promise.all([
-      prisma.attendanceRecord.findMany({
-        where: dailyWhere,
-        include: {
-          student: { select: { name: true, enrollmentNumber: true } },
-          subject: { select: { name: true, code: true } },
-        },
-        orderBy: { date: "desc" },
-        take: 1000,
-      }),
-      prisma.projectAttendance.findMany({
-        where: projectWhere,
-        include: {
-          student: { select: { name: true, enrollmentNumber: true } },
-          subject: { select: { name: true, code: true } },
-          project: { select: { title: true } },
-          presentation: { select: { title: true } },
-          meeting: { select: { title: true } },
-        },
-        orderBy: { sessionAt: "desc" },
-        take: 1000,
-      }),
+      includeDailyForStudent
+        ? prisma.attendanceRecord.findMany({
+            where: dailyWhere,
+            include: {
+              student: { select: { name: true, enrollmentNumber: true } },
+              subject: { select: { name: true, code: true } },
+            },
+            orderBy: { date: "desc" },
+          })
+        : Promise.resolve([]),
+      includeProjectForStudent
+        ? prisma.projectAttendance.findMany({
+            where: projectWhere,
+            include: {
+              student: { select: { name: true, enrollmentNumber: true } },
+              subject: { select: { name: true, code: true } },
+              project: { select: { title: true } },
+              presentation: { select: { title: true } },
+              meeting: { select: { title: true } },
+            },
+            orderBy: { sessionAt: "desc" },
+          })
+        : Promise.resolve([]),
     ]);
 
     const dailyStats = computeAttendanceStats(daily, leavePolicy);
@@ -367,15 +497,28 @@ async function generateAttendanceReport(reportType, user, filters = {}) {
   let title = "Project-Wise Attendance Report";
   if (type === "review") {
     title = "Review-Wise Attendance Report";
-    if (!filters.attendanceType || filters.attendanceType === "ALL") {
-      scopedProjectWhere.attendanceType = { in: ["REVIEW_1", "REVIEW_2", "FINAL_REVIEW"] };
+    if (filters.attendanceType && REVIEW_ATTENDANCE_TYPES.includes(filters.attendanceType)) {
+      scopedProjectWhere.attendanceType = filters.attendanceType;
+    } else if (filters.attendanceType && filters.attendanceType !== "ALL") {
+      scopedProjectWhere.id = "__none__";
+    } else {
+      scopedProjectWhere.attendanceType = { in: REVIEW_ATTENDANCE_TYPES };
     }
   } else if (type === "meeting") {
     title = "Meeting Attendance Report";
-    if (!filters.attendanceType || filters.attendanceType === "ALL") {
-      scopedProjectWhere.attendanceType = mentorMeetingsOnly
-        ? "MENTOR_MEETING"
-        : { in: ["MENTOR_MEETING", "FACULTY_MEETING"] };
+    const allowedMeetingTypes = mentorMeetingsOnly
+      ? ["MENTOR_MEETING"]
+      : facultyNoMentorMeetings
+        ? ["FACULTY_MEETING"]
+        : MEETING_ATTENDANCE_TYPES;
+
+    if (filters.attendanceType && allowedMeetingTypes.includes(filters.attendanceType)) {
+      scopedProjectWhere.attendanceType = filters.attendanceType;
+    } else if (filters.attendanceType && filters.attendanceType !== "ALL") {
+      scopedProjectWhere.id = "__none__";
+    } else {
+      scopedProjectWhere.attendanceType =
+        allowedMeetingTypes.length === 1 ? allowedMeetingTypes[0] : { in: allowedMeetingTypes };
     }
   }
 
@@ -390,7 +533,6 @@ async function generateAttendanceReport(reportType, user, filters = {}) {
       recordedBy: { select: { name: true } },
     },
     orderBy: [{ sessionAt: "desc" }, { student: { enrollmentNumber: "asc" } }],
-    take: 2000,
   });
 
   const stats = computeAttendanceStats(projectRows, leavePolicy);
@@ -433,4 +575,5 @@ async function generateAttendanceReport(reportType, user, filters = {}) {
 module.exports = {
   generateAttendanceReport,
   buildScopedFilters,
+  validateFilterHierarchy,
 };

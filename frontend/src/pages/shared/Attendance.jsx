@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import {
   UserCheck,
@@ -30,6 +30,15 @@ import {
 } from "../../services/index.js";
 import { apiErrorMessage } from "../../utils/format.js";
 import { ATTENDANCE_STATUS_META, ATTENDANCE_TYPE_LABELS } from "../../utils/constants.js";
+import {
+  getFilteredSemesters,
+  formatSemesterLabel,
+  getFilteredSubjects,
+  getFilteredProjects,
+  applyCascadingFilters,
+  getCleanFiltersForReportType,
+  buildReportRequestParams,
+} from "../../utils/attendanceFilters.js";
 import {
   PageHeader,
   Tabs,
@@ -122,6 +131,16 @@ export default function Attendance() {
   }, [isFaculty, user?.id]);
 
   const attendanceEnabled = settings.ATTENDANCE_ENABLED === "true";
+  const dailyTrackingEnabled =
+    attendanceEnabled &&
+    (settings.DAILY_ATTENDANCE_ENABLED !== undefined
+      ? settings.DAILY_ATTENDANCE_ENABLED === "true"
+      : true);
+  const projectTrackingEnabled =
+    attendanceEnabled &&
+    (settings.PROJECT_ATTENDANCE_ENABLED !== undefined
+      ? settings.PROJECT_ATTENDANCE_ENABLED === "true"
+      : true);
   const minPercentage = Number(settings.MIN_ATTENDANCE_FOR_IDEA || "0");
 
   const tabs = [
@@ -158,12 +177,12 @@ export default function Attendance() {
           <ShieldAlert size={19} color={attendanceEnabled ? "var(--blue-400)" : "var(--slate-400)"} />
           <div style={{ fontSize: "0.85rem" }}>
             <strong style={{ color: "var(--white)" }}>
-              Policy: {attendanceEnabled ? "ENABLED" : "OPTIONAL / DISABLED (Default)"}
+              Tracking: {attendanceEnabled ? `Active (Daily ${dailyTrackingEnabled ? "ON" : "OFF"} · Project ${projectTrackingEnabled ? "ON" : "OFF"})` : "Disabled (Default Optional)"}
             </strong>
             <span style={{ color: "var(--slate-400)", marginLeft: 10 }}>
               {attendanceEnabled && minPercentage > 0
-                ? `Idea submission eligibility requires ${minPercentage}% minimum daily attendance (Leave policy: ${settings.ATTENDANCE_LEAVE_POLICY || "EXCLUDE"}).`
-                : "Attendance is tracked without blocking project idea submissions."}
+                ? `Idea rule: ${minPercentage}% min daily attendance (${settings.ATTENDANCE_LEAVE_POLICY || "EXCLUDE"}).`
+                : "Idea rule: Optional — project idea submissions are unblocked."}
             </span>
           </div>
         </div>
@@ -181,10 +200,17 @@ export default function Attendance() {
           years={years}
           semesters={semesters}
           subjects={subjects}
-          minPercentage={minPercentage}
+          dailyTrackingEnabled={dailyTrackingEnabled}
         />
       ) : activeTab === "project" ? (
-        <ProjectAttendanceTab projects={projects} user={user} />
+        <ProjectAttendanceTab
+          years={years}
+          semesters={semesters}
+          subjects={subjects}
+          projects={projects}
+          user={user}
+          projectTrackingEnabled={projectTrackingEnabled}
+        />
       ) : activeTab === "history" ? (
         <AttendanceHistoryTab
           years={years}
@@ -200,6 +226,7 @@ export default function Attendance() {
           subjects={subjects}
           projects={projects}
           isMentor={isMentor}
+          user={user}
         />
       )}
     </div>
@@ -208,7 +235,7 @@ export default function Attendance() {
 
 /* ── TAB 1: DAILY ATTENDANCE ──────────────────────────────────────────────── */
 
-function DailyAttendanceTab({ years, semesters, subjects }) {
+function DailyAttendanceTab({ years, semesters, subjects, dailyTrackingEnabled }) {
   const [selectedYearId, setSelectedYearId] = useState("");
   const [selectedSemesterId, setSelectedSemesterId] = useState("");
   const [selectedSubjectId, setSelectedSubjectId] = useState("");
@@ -218,40 +245,54 @@ function DailyAttendanceTab({ years, semesters, subjects }) {
   const [loading, setLoading] = useState(false);
   const [saving, setSaving] = useState(false);
   const [sheet, setSheet] = useState(null);
+  const [sheetError, setSheetError] = useState("");
   const [attendanceMap, setAttendanceMap] = useState({});
   const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
+  const sheetReqRef = useRef(0);
 
   const filteredSemesters = useMemo(
-    () => semesters.filter((s) => !selectedYearId || s.academicYearId === selectedYearId),
-    [semesters, selectedYearId]
+    () => getFilteredSemesters(semesters, years, selectedYearId),
+    [semesters, years, selectedYearId]
   );
 
   const filteredSubjects = useMemo(
-    () =>
-      subjects.filter((sub) => {
-        if (selectedYearId && sub.academicYearId !== selectedYearId) return false;
-        if (selectedSemesterId && sub.semesterId !== selectedSemesterId) return false;
-        return true;
-      }),
+    () => getFilteredSubjects(subjects, selectedYearId, selectedSemesterId),
     [subjects, selectedYearId, selectedSemesterId]
   );
+
+  useEffect(() => {
+    if (selectedSemesterId && !filteredSemesters.some((s) => s.id === selectedSemesterId)) {
+      setSelectedSemesterId("");
+    }
+  }, [filteredSemesters, selectedSemesterId]);
 
   useEffect(() => {
     if (filteredSubjects.length > 0 && !filteredSubjects.some((s) => s.id === selectedSubjectId)) {
       setSelectedSubjectId(filteredSubjects[0].id);
     } else if (filteredSubjects.length === 0) {
       setSelectedSubjectId("");
+      setSheet(null);
+      setAttendanceMap({});
+      setSheetError("");
     }
   }, [filteredSubjects, selectedSubjectId]);
 
   const loadSheet = async () => {
-    if (!selectedSubjectId || !selectedDate) return;
+    const reqId = ++sheetReqRef.current;
+    setSheet(null);
+    setAttendanceMap({});
+    setSheetError("");
+    if (!selectedSubjectId || !selectedDate) {
+      setLoading(false);
+      return;
+    }
     setLoading(true);
     try {
       const { data } = await attendanceApi.getDailySheet({
         subjectId: selectedSubjectId,
         date: selectedDate,
       });
+      if (reqId !== sheetReqRef.current) return;
       setSheet(data);
       const map = {};
       for (const row of data.students || []) {
@@ -260,13 +301,17 @@ function DailyAttendanceTab({ years, semesters, subjects }) {
           remarks: row.remarks || "",
           wasSavedStatus: row.saved ? row.status : "NOT_MARKED",
           wasSavedRemarks: row.saved ? row.remarks || "" : "",
+          expectedUpdatedAt: row.updatedAt || null,
         };
       }
       setAttendanceMap(map);
     } catch (err) {
-      toast.error(apiErrorMessage(err));
+      if (reqId !== sheetReqRef.current) return;
+      const msg = apiErrorMessage(err);
+      setSheetError(msg);
+      toast.error(msg);
     } finally {
-      setLoading(false);
+      if (reqId === sheetReqRef.current) setLoading(false);
     }
   };
 
@@ -309,11 +354,13 @@ function DailyAttendanceTab({ years, semesters, subjects }) {
   }, [attendanceMap]);
 
   const submitAttendance = async (overwriteConfirmed = false) => {
-    if (!selectedSubjectId) return toast.error("Please select a subject.");
+    if (!selectedSubjectId || !selectedDate) return toast.error("Please select a subject and valid date.");
+    if (loading || sheetError) return toast.error("Wait for the attendance sheet to finish loading.");
     const rows = Object.entries(attendanceMap).map(([studentId, val]) => ({
       studentId,
       status: val.status,
       remarks: val.remarks || null,
+      ...(val.expectedUpdatedAt && { expectedUpdatedAt: val.expectedUpdatedAt }),
     }));
     if (!rows.length) return toast.error("No students to save.");
 
@@ -338,16 +385,22 @@ function DailyAttendanceTab({ years, semesters, subjects }) {
         setConfirmOverwriteOpen(true);
       } else {
         toast.error(apiErrorMessage(err));
+        if (err?.response?.data?.concurrentConflict) {
+          await loadSheet();
+        }
       }
     } finally {
       setSaving(false);
     }
   };
 
-  const shareWhatsApp = async (student, status) => {
+  const shareWhatsApp = async (studentId) => {
     try {
-      const msg = `Hi ${student.name}, your daily attendance for ${sheet?.subject?.code || "subject"} on ${selectedDate} is marked as ${status}. Please check SAPMS.`;
-      const { data } = await attendanceApi.getWhatsAppLink({ studentId: student.id, message: msg });
+      const { data } = await attendanceApi.getWhatsAppLink({
+        studentId,
+        subjectId: selectedSubjectId,
+        date: selectedDate,
+      });
       if (data?.url) window.open(data.url, "_blank", "noopener,noreferrer");
     } catch (err) {
       toast.error(apiErrorMessage(err));
@@ -399,14 +452,21 @@ function DailyAttendanceTab({ years, semesters, subjects }) {
             <select
               className="form-input"
               value={selectedSemesterId}
+              disabled={filteredSemesters.length === 0}
               onChange={(e) => setSelectedSemesterId(e.target.value)}
             >
-              <option value="">All Semesters</option>
-              {filteredSemesters.map((sem) => (
-                <option key={sem.id} value={sem.id}>
-                  Semester {sem.number}
-                </option>
-              ))}
+              {filteredSemesters.length === 0 ? (
+                <option value="">No semesters for selected year</option>
+              ) : (
+                <>
+                  <option value="">All Semesters</option>
+                  {filteredSemesters.map((sem) => (
+                    <option key={sem.id} value={sem.id}>
+                      {formatSemesterLabel(sem, years, selectedYearId)}
+                    </option>
+                  ))}
+                </>
+              )}
             </select>
           </div>
 
@@ -415,10 +475,11 @@ function DailyAttendanceTab({ years, semesters, subjects }) {
             <select
               className="form-input"
               value={selectedSubjectId}
+              disabled={filteredSubjects.length === 0}
               onChange={(e) => setSelectedSubjectId(e.target.value)}
             >
               {filteredSubjects.length === 0 ? (
-                <option value="">No assigned subjects</option>
+                <option value="">No matching subjects</option>
               ) : (
                 filteredSubjects.map((sub) => (
                   <option key={sub.id} value={sub.id}>
@@ -443,6 +504,44 @@ function DailyAttendanceTab({ years, semesters, subjects }) {
           </div>
         </div>
       </div>
+
+      {!dailyTrackingEnabled && (
+        <div
+          className="glass-card"
+          style={{
+            padding: "10px 14px",
+            marginBottom: 16,
+            borderColor: "rgba(148,163,184,0.3)",
+            background: "rgba(148,163,184,0.08)",
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
+            fontSize: "0.8125rem",
+            color: "var(--slate-300)",
+          }}
+        >
+          <AlertTriangle size={16} color="var(--slate-400)" />
+          <span>
+            Daily subject attendance tracking is currently disabled in System Settings. Historical records remain preserved and viewable, but new roll-calls cannot be saved.
+          </span>
+        </div>
+      )}
+
+      {sheetError && (
+        <div
+          className="glass-card"
+          style={{
+            padding: "10px 14px",
+            marginBottom: 16,
+            borderColor: "rgba(239,68,68,0.35)",
+            background: "rgba(239,68,68,0.08)",
+            color: "#fca5a5",
+            fontSize: "0.82rem",
+          }}
+        >
+          {sheetError}
+        </div>
+      )}
 
       {/* Warning banner if saved records exist */}
       {sheet?.hasSavedRecords && (
@@ -478,10 +577,20 @@ function DailyAttendanceTab({ years, semesters, subjects }) {
       {/* Toolbar */}
       <div className="flex items-center justify-between gap-3 mb-4" style={{ flexWrap: "wrap" }}>
         <div className="flex gap-2" style={{ flexWrap: "wrap" }}>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={() => markAll("PRESENT")}>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={loading || saving || !dailyTrackingEnabled || students.length === 0 || Boolean(sheetError)}
+            onClick={() => markAll("PRESENT")}
+          >
             <CheckCircle2 size={14} color="#22c55e" /> Mark All Present
           </button>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={() => markAll("ABSENT")}>
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={loading || saving || !dailyTrackingEnabled || students.length === 0 || Boolean(sheetError)}
+            onClick={() => markAll("ABSENT")}
+          >
             <XCircle size={14} color="#ef4444" /> Mark All Absent
           </button>
         </div>
@@ -502,7 +611,7 @@ function DailyAttendanceTab({ years, semesters, subjects }) {
           <button
             type="button"
             className="btn btn-primary"
-            disabled={saving || loading || students.length === 0}
+            disabled={saving || loading || !dailyTrackingEnabled || !selectedSubjectId || !selectedDate || students.length === 0 || Boolean(sheetError)}
             onClick={() => submitAttendance(false)}
           >
             <Save size={15} />
@@ -516,6 +625,15 @@ function DailyAttendanceTab({ years, semesters, subjects }) {
         {loading ? (
           <div style={{ padding: 48, textAlign: "center" }}>
             <Loader2 size={22} className="spin" />
+          </div>
+        ) : !selectedSubjectId ? (
+          <div style={{ padding: 36 }}>
+            <EmptyState
+              compact
+              icon={BookOpen}
+              title="No matching subjects"
+              message="No subject matches the selected academic year and semester."
+            />
           </div>
         ) : filteredRows.length === 0 ? (
           <div style={{ padding: 36 }}>
@@ -592,13 +710,23 @@ function DailyAttendanceTab({ years, semesters, subjects }) {
                         />
                       </td>
                       <td style={{ textAlign: "right" }}>
-                        {row.student.mobile && val.status !== "NOT_MARKED" && (
+                        {row.student.hasPhone && row.saved && val.wasSavedStatus !== "NOT_MARKED" && (
                           <button
                             type="button"
                             className="btn-icon-sm"
-                            title="Share via WhatsApp (wa.me)"
-                            onClick={() => shareWhatsApp(row.student, val.status)}
-                            style={{ color: "#22c55e" }}
+                            disabled={val.wasSavedStatus !== val.status || (val.wasSavedRemarks || "") !== (val.remarks || "")}
+                            title={
+                              val.wasSavedStatus !== val.status || (val.wasSavedRemarks || "") !== (val.remarks || "")
+                                ? "Save updated attendance first before sharing via WhatsApp"
+                                : "Share saved status via WhatsApp (wa.me)"
+                            }
+                            onClick={() => shareWhatsApp(row.studentId)}
+                            style={{
+                              color:
+                                val.wasSavedStatus !== val.status || (val.wasSavedRemarks || "") !== (val.remarks || "")
+                                  ? "var(--slate-500)"
+                                  : "#22c55e",
+                            }}
                           >
                             <MessageCircle size={15} />
                           </button>
@@ -628,11 +756,16 @@ function DailyAttendanceTab({ years, semesters, subjects }) {
 
 /* ── TAB 2: PROJECT REVIEW & MEETING ATTENDANCE ───────────────────────────── */
 
-function ProjectAttendanceTab({ projects, user }) {
+function ProjectAttendanceTab({ years, semesters, subjects, projects, user, projectTrackingEnabled }) {
   const isMentor = user?.role === "MENTOR";
   const isFaculty = user?.role === "FACULTY";
 
-  const [selectedProjectId, setSelectedProjectId] = useState("");
+  const [cascading, setCascading] = useState({
+    academicYearId: "",
+    semesterId: "",
+    subjectId: "",
+    projectId: "",
+  });
   const [selectedType, setSelectedType] = useState(isMentor ? "MENTOR_MEETING" : "ALL");
   const [selectedDate, setSelectedDate] = useState("");
   const [events, setEvents] = useState([]);
@@ -643,40 +776,85 @@ function ProjectAttendanceTab({ projects, user }) {
   const [loadingSheet, setLoadingSheet] = useState(false);
   const [saving, setSaving] = useState(false);
   const [sheet, setSheet] = useState(null);
+  const [eventsError, setEventsError] = useState("");
+  const [sheetError, setSheetError] = useState("");
   const [attendanceMap, setAttendanceMap] = useState({});
   const [confirmOverwriteOpen, setConfirmOverwriteOpen] = useState(false);
+  const eventsReqRef = useRef(0);
+  const sheetReqRef = useRef(0);
+
+  const filteredSemesters = useMemo(
+    () => getFilteredSemesters(semesters, years, cascading.academicYearId),
+    [semesters, years, cascading.academicYearId]
+  );
+
+  const filteredSubjects = useMemo(
+    () => getFilteredSubjects(subjects, cascading.academicYearId, cascading.semesterId),
+    [subjects, cascading.academicYearId, cascading.semesterId]
+  );
+
+  const filteredProjects = useMemo(
+    () =>
+      getFilteredProjects(
+        projects,
+        cascading.academicYearId,
+        cascading.semesterId,
+        cascading.subjectId
+      ),
+    [projects, cascading.academicYearId, cascading.semesterId, cascading.subjectId]
+  );
+
+  const updateProjectFilter = (field, value) => {
+    setCascading((prev) =>
+      applyCascadingFilters(prev, field, value, { years, semesters, subjects, projects })
+    );
+  };
 
   const loadEvents = async () => {
+    const reqId = ++eventsReqRef.current;
     setLoadingEvents(true);
+    setEventsError("");
+    setSheet(null);
+    setAttendanceMap({});
+    setSheetError("");
     try {
       const params = {
-        ...(selectedProjectId && { projectId: selectedProjectId }),
+        ...(!isMentor && cascading.academicYearId && { academicYearId: cascading.academicYearId }),
+        ...(!isMentor && cascading.semesterId && { semesterId: cascading.semesterId }),
+        ...(!isMentor && cascading.subjectId && { subjectId: cascading.subjectId }),
+        ...(cascading.projectId && { projectId: cascading.projectId }),
         ...(selectedType && selectedType !== "ALL" && { attendanceType: selectedType }),
         ...(selectedDate && { date: selectedDate }),
       };
       const { data } = await attendanceApi.getProjectEvents(params);
-      setEvents(data || []);
-      if (data?.length) {
-        const first = data[0];
+      if (reqId !== eventsReqRef.current) return;
+      const list = data || [];
+      setEvents(list);
+      if (list.length) {
+        const first = list[0];
         const nextKey = `${first.scheduledEventId}::${first.attendanceType}`;
         setSelectedEventKey((prev) =>
-          data.some((e) => `${e.scheduledEventId}::${e.attendanceType}` === prev) ? prev : nextKey
+          list.some((e) => `${e.scheduledEventId}::${e.attendanceType}` === prev) ? prev : nextKey
         );
       } else {
         setSelectedEventKey("");
-        setSheet(null);
       }
     } catch (err) {
-      toast.error(apiErrorMessage(err));
+      if (reqId !== eventsReqRef.current) return;
+      const msg = apiErrorMessage(err);
+      setEventsError(msg);
+      setEvents([]);
+      setSelectedEventKey("");
+      toast.error(msg);
     } finally {
-      setLoadingEvents(false);
+      if (reqId === eventsReqRef.current) setLoadingEvents(false);
     }
   };
 
   useEffect(() => {
     loadEvents();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [selectedProjectId, selectedType, selectedDate]);
+  }, [cascading, selectedType, selectedDate]);
 
   const activeEvent = useMemo(
     () => events.find((e) => `${e.scheduledEventId}::${e.attendanceType}` === selectedEventKey) || null,
@@ -685,18 +863,27 @@ function ProjectAttendanceTab({ projects, user }) {
 
   useEffect(() => {
     if (activeEvent) setOverrideType(activeEvent.attendanceType);
+    else setOverrideType("");
   }, [activeEvent]);
 
   const effectiveType = overrideType || activeEvent?.attendanceType || "";
 
   const loadProjectSheet = async () => {
-    if (!activeEvent || !effectiveType) return;
+    const reqId = ++sheetReqRef.current;
+    setSheet(null);
+    setAttendanceMap({});
+    setSheetError("");
+    if (!activeEvent || !effectiveType) {
+      setLoadingSheet(false);
+      return;
+    }
     setLoadingSheet(true);
     try {
       const { data } = await attendanceApi.getProjectSheet({
         scheduledEventId: activeEvent.scheduledEventId,
         attendanceType: effectiveType,
       });
+      if (reqId !== sheetReqRef.current) return;
       setSheet(data);
       const map = {};
       for (const row of data.students || []) {
@@ -705,13 +892,17 @@ function ProjectAttendanceTab({ projects, user }) {
           remarks: row.remarks || "",
           wasSavedStatus: row.saved ? row.status : "NOT_MARKED",
           wasSavedRemarks: row.saved ? row.remarks || "" : "",
+          expectedUpdatedAt: row.updatedAt || null,
         };
       }
       setAttendanceMap(map);
     } catch (err) {
-      toast.error(apiErrorMessage(err));
+      if (reqId !== sheetReqRef.current) return;
+      const msg = apiErrorMessage(err);
+      setSheetError(msg);
+      toast.error(msg);
     } finally {
-      setLoadingSheet(false);
+      if (reqId === sheetReqRef.current) setLoadingSheet(false);
     }
   };
 
@@ -731,10 +922,12 @@ function ProjectAttendanceTab({ projects, user }) {
 
   const saveProjectAttendance = async (overwriteConfirmed = false) => {
     if (!activeEvent || !effectiveType) return;
+    if (loadingEvents || loadingSheet || sheetError) return toast.error("Wait for session sheet to finish loading.");
     const records = Object.entries(attendanceMap).map(([studentId, val]) => ({
       studentId,
       status: val.status,
       remarks: val.remarks || null,
+      ...(val.expectedUpdatedAt && { expectedUpdatedAt: val.expectedUpdatedAt }),
     }));
     if (!records.length) return toast.error("No project team members found.");
 
@@ -759,9 +952,35 @@ function ProjectAttendanceTab({ projects, user }) {
         setConfirmOverwriteOpen(true);
       } else {
         toast.error(apiErrorMessage(err));
+        if (err?.response?.data?.concurrentConflict) {
+          await loadProjectSheet();
+        }
       }
     } finally {
       setSaving(false);
+    }
+  };
+
+  const markAllProject = (status) => {
+    setAttendanceMap((prev) => {
+      const next = { ...prev };
+      for (const id of Object.keys(next)) {
+        next[id] = { ...next[id], status };
+      }
+      return next;
+    });
+  };
+
+  const shareProjectWhatsApp = async (studentId) => {
+    try {
+      const { data } = await attendanceApi.getWhatsAppLink({
+        studentId,
+        scheduledEventId: activeEvent.scheduledEventId,
+        attendanceType: effectiveType,
+      });
+      if (data?.url) window.open(data.url, "_blank", "noopener,noreferrer");
+    } catch (err) {
+      toast.error(apiErrorMessage(err));
     }
   };
 
@@ -779,22 +998,111 @@ function ProjectAttendanceTab({ projects, user }) {
 
   return (
     <div>
+      {!projectTrackingEnabled && (
+        <div
+          className="glass-card"
+          style={{
+            padding: "10px 14px",
+            marginBottom: 16,
+            borderColor: "rgba(148,163,184,0.3)",
+            background: "rgba(148,163,184,0.08)",
+            display: "flex",
+            alignItems: "center",
+            gap: 10,
+            fontSize: "0.8125rem",
+            color: "var(--slate-300)",
+          }}
+        >
+          <AlertTriangle size={16} color="var(--slate-400)" />
+          <span>
+            Project review &amp; meeting attendance tracking is currently disabled in System Settings. Historical records remain preserved, but new entries cannot be saved.
+          </span>
+        </div>
+      )}
+
       {/* Filters for existing scheduled Presentations & Meetings */}
       <div className="glass-card" style={{ padding: 16, marginBottom: 18 }}>
-        <div className="form-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: 12 }}>
+        <div className="form-grid" style={{ gridTemplateColumns: "repeat(auto-fit, minmax(185px, 1fr))", gap: 12 }}>
+          {!isMentor && (
+            <>
+              <div className="form-group">
+                <label className="form-label">Academic Year</label>
+                <select
+                  className="form-input"
+                  value={cascading.academicYearId}
+                  onChange={(e) => updateProjectFilter("academicYearId", e.target.value)}
+                >
+                  <option value="">All Academic Years</option>
+                  {years.map((y) => (
+                    <option key={y.id} value={y.id}>{y.label}</option>
+                  ))}
+                </select>
+              </div>
+              <div className="form-group">
+                <label className="form-label">Semester</label>
+                <select
+                  className="form-input"
+                  value={cascading.semesterId}
+                  disabled={filteredSemesters.length === 0}
+                  onChange={(e) => updateProjectFilter("semesterId", e.target.value)}
+                >
+                  {filteredSemesters.length === 0 ? (
+                    <option value="">No semesters</option>
+                  ) : (
+                    <>
+                      <option value="">All Semesters</option>
+                      {filteredSemesters.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {formatSemesterLabel(s, years, cascading.academicYearId)}
+                        </option>
+                      ))}
+                    </>
+                  )}
+                </select>
+              </div>
+              <div className="form-group">
+                <label className="form-label">Subject</label>
+                <select
+                  className="form-input"
+                  value={cascading.subjectId}
+                  disabled={filteredSubjects.length === 0}
+                  onChange={(e) => updateProjectFilter("subjectId", e.target.value)}
+                >
+                  {filteredSubjects.length === 0 ? (
+                    <option value="">No matching subjects</option>
+                  ) : (
+                    <>
+                      <option value="">All Subjects</option>
+                      {filteredSubjects.map((s) => (
+                        <option key={s.id} value={s.id}>{s.code} - {s.name}</option>
+                      ))}
+                    </>
+                  )}
+                </select>
+              </div>
+            </>
+          )}
+
           <div className="form-group">
             <label className="form-label">Project</label>
             <select
               className="form-input"
-              value={selectedProjectId}
-              onChange={(e) => setSelectedProjectId(e.target.value)}
+              value={cascading.projectId}
+              disabled={filteredProjects.length === 0}
+              onChange={(e) => updateProjectFilter("projectId", e.target.value)}
             >
-              <option value="">All Accessible Projects</option>
-              {projects.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.title}
-                </option>
-              ))}
+              {filteredProjects.length === 0 ? (
+                <option value="">No matching projects</option>
+              ) : (
+                <>
+                  <option value="">All Accessible Projects</option>
+                  {filteredProjects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.title}
+                    </option>
+                  ))}
+                </>
+              )}
             </select>
           </div>
 
@@ -823,7 +1131,7 @@ function ProjectAttendanceTab({ projects, user }) {
             />
           </div>
 
-          <div className="form-group">
+          <div className="form-group" style={{ gridColumn: "span 2" }}>
             <label className="form-label">Scheduled Review / Meeting Session</label>
             <select
               className="form-input"
@@ -846,6 +1154,22 @@ function ProjectAttendanceTab({ projects, user }) {
           </div>
         </div>
       </div>
+
+      {eventsError && (
+        <div
+          className="glass-card"
+          style={{
+            padding: "10px 14px",
+            marginBottom: 16,
+            borderColor: "rgba(239,68,68,0.35)",
+            background: "rgba(239,68,68,0.08)",
+            color: "#fca5a5",
+            fontSize: "0.82rem",
+          }}
+        >
+          {eventsError}
+        </div>
+      )}
 
       {loadingEvents ? (
         <div className="glass-card" style={{ padding: 48, textAlign: "center" }}>
@@ -874,8 +1198,8 @@ function ProjectAttendanceTab({ projects, user }) {
                 </div>
               </div>
 
-              <div className="flex items-center gap-3" style={{ flexWrap: "wrap" }}>
-                {activeEvent.allowedTypes?.length > 1 && (
+              <div className="flex items-center gap-2" style={{ flexWrap: "wrap" }}>
+                {!activeEvent.lockedType && activeEvent.allowedTypes?.length > 1 ? (
                   <select
                     className="form-input"
                     value={effectiveType}
@@ -888,12 +1212,33 @@ function ProjectAttendanceTab({ projects, user }) {
                       </option>
                     ))}
                   </select>
+                ) : (
+                  <span className="badge badge-purple">
+                    {ATTENDANCE_TYPE_LABELS[effectiveType] || effectiveType}
+                  </span>
                 )}
 
                 <button
                   type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={loadingSheet || loadingEvents || saving || !projectTrackingEnabled || !(sheet?.students?.length) || Boolean(sheetError)}
+                  onClick={() => markAllProject("PRESENT")}
+                >
+                  <CheckCircle2 size={14} color="#22c55e" /> Mark All Present
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-secondary btn-sm"
+                  disabled={loadingSheet || loadingEvents || saving || !projectTrackingEnabled || !(sheet?.students?.length) || Boolean(sheetError)}
+                  onClick={() => markAllProject("ABSENT")}
+                >
+                  <XCircle size={14} color="#ef4444" /> Mark All Absent
+                </button>
+
+                <button
+                  type="button"
                   className="btn btn-primary"
-                  disabled={saving || loadingSheet || !(sheet?.students?.length)}
+                  disabled={saving || loadingSheet || loadingEvents || !projectTrackingEnabled || !(sheet?.students?.length) || Boolean(sheetError)}
                   onClick={() => saveProjectAttendance(false)}
                 >
                   <Save size={15} />
@@ -902,6 +1247,22 @@ function ProjectAttendanceTab({ projects, user }) {
               </div>
             </div>
           </div>
+
+          {sheetError && (
+            <div
+              className="glass-card"
+              style={{
+                padding: "10px 14px",
+                marginBottom: 16,
+                borderColor: "rgba(239,68,68,0.35)",
+                background: "rgba(239,68,68,0.08)",
+                color: "#fca5a5",
+                fontSize: "0.82rem",
+              }}
+            >
+              {sheetError}
+            </div>
+          )}
 
           <div className="glass-card" style={{ padding: 0, overflow: "hidden" }}>
             {loadingSheet ? (
@@ -926,6 +1287,7 @@ function ProjectAttendanceTab({ projects, user }) {
                       <th>Team Member</th>
                       <th style={{ width: 390 }}>Session Status</th>
                       <th>Remarks</th>
+                      <th style={{ width: 70, textAlign: "right" }}>Share</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -994,6 +1356,29 @@ function ProjectAttendanceTab({ projects, user }) {
                               style={{ height: 32, fontSize: "0.8rem" }}
                             />
                           </td>
+                          <td style={{ textAlign: "right" }}>
+                            {m.student.hasPhone && m.saved && val.wasSavedStatus !== "NOT_MARKED" && (
+                              <button
+                                type="button"
+                                className="btn-icon-sm"
+                                disabled={val.wasSavedStatus !== val.status || (val.wasSavedRemarks || "") !== (val.remarks || "")}
+                                title={
+                                  val.wasSavedStatus !== val.status || (val.wasSavedRemarks || "") !== (val.remarks || "")
+                                    ? "Save updated session attendance first before sharing via WhatsApp"
+                                    : "Share saved status via WhatsApp (wa.me)"
+                                }
+                                onClick={() => shareProjectWhatsApp(m.studentId)}
+                                style={{
+                                  color:
+                                    val.wasSavedStatus !== val.status || (val.wasSavedRemarks || "") !== (val.remarks || "")
+                                      ? "var(--slate-500)"
+                                      : "#22c55e",
+                                }}
+                              >
+                                <MessageCircle size={15} />
+                              </button>
+                            )}
+                          </td>
                         </tr>
                       );
                     })}
@@ -1038,25 +1423,69 @@ function AttendanceHistoryTab({ years, semesters, subjects, projects, isMentor }
   const [total, setTotal] = useState(0);
   const [auditLogs, setAuditLogs] = useState([]);
   const [loading, setLoading] = useState(false);
+  const [historyError, setHistoryError] = useState("");
+  const historyReqRef = useRef(0);
+
+  const filteredSemesters = useMemo(
+    () => getFilteredSemesters(semesters, years, filters.academicYearId),
+    [semesters, years, filters.academicYearId]
+  );
+
+  const filteredSubjects = useMemo(
+    () => getFilteredSubjects(subjects, filters.academicYearId, filters.semesterId),
+    [subjects, filters.academicYearId, filters.semesterId]
+  );
+
+  const filteredProjects = useMemo(
+    () =>
+      getFilteredProjects(
+        projects,
+        filters.academicYearId,
+        filters.semesterId,
+        filters.subjectId
+      ),
+    [projects, filters.academicYearId, filters.semesterId, filters.subjectId]
+  );
+
+  const updateFilter = (field, value) => {
+    setPage(1);
+    setFilters((prev) =>
+      applyCascadingFilters(prev, field, value, { years, semesters, subjects, projects })
+    );
+  };
 
   const loadHistory = async () => {
+    const reqId = ++historyReqRef.current;
     setLoading(true);
+    setHistoryError("");
     try {
       if (subView === "records") {
-        const { data } = await attendanceApi.getHistory({ ...filters, page, limit: 25 });
+        const cleanFilters = {};
+        for (const [k, v] of Object.entries(filters)) {
+          if (v !== "" && v !== null && v !== undefined) cleanFilters[k] = v;
+        }
+        const { data } = await attendanceApi.getHistory({ ...cleanFilters, page, limit: 25 });
+        if (reqId !== historyReqRef.current) return;
         setRecords(data.records || []);
         setTotal(data.total || 0);
       } else {
         const { data } = await attendanceApi.getAuditLogs({
           ...(filters.subjectId && { subjectId: filters.subjectId }),
           ...(filters.projectId && { projectId: filters.projectId }),
+          ...(filters.attendanceType && filters.attendanceType !== "ALL" && { attendanceType: filters.attendanceType }),
+          ...(filters.startDate && { startDate: filters.startDate }),
+          ...(filters.endDate && { endDate: filters.endDate }),
         });
+        if (reqId !== historyReqRef.current) return;
         setAuditLogs(data || []);
       }
     } catch (err) {
-      toast.error(apiErrorMessage(err));
+      if (reqId !== historyReqRef.current) return;
+      const msg = apiErrorMessage(err);
+      setHistoryError(msg);
+      toast.error(msg);
     } finally {
-      setLoading(false);
+      if (reqId === historyReqRef.current) setLoading(false);
     }
   };
 
@@ -1093,7 +1522,7 @@ function AttendanceHistoryTab({ years, semesters, subjects, projects, isMentor }
               <select
                 className="form-input"
                 value={filters.academicYearId}
-                onChange={(e) => setFilters((f) => ({ ...f, academicYearId: e.target.value }))}
+                onChange={(e) => updateFilter("academicYearId", e.target.value)}
               >
                 <option value="">All Academic Years</option>
                 {years.map((y) => <option key={y.id} value={y.id}>{y.label}</option>)}
@@ -1101,34 +1530,59 @@ function AttendanceHistoryTab({ years, semesters, subjects, projects, isMentor }
               <select
                 className="form-input"
                 value={filters.semesterId}
-                onChange={(e) => setFilters((f) => ({ ...f, semesterId: e.target.value }))}
+                disabled={filteredSemesters.length === 0}
+                onChange={(e) => updateFilter("semesterId", e.target.value)}
               >
-                <option value="">All Semesters</option>
-                {semesters.map((s) => <option key={s.id} value={s.id}>Semester {s.number}</option>)}
+                {filteredSemesters.length === 0 ? (
+                  <option value="">No semesters</option>
+                ) : (
+                  <>
+                    <option value="">All Semesters</option>
+                    {filteredSemesters.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {formatSemesterLabel(s, years, filters.academicYearId)}
+                      </option>
+                    ))}
+                  </>
+                )}
               </select>
               <select
                 className="form-input"
                 value={filters.subjectId}
-                onChange={(e) => setFilters((f) => ({ ...f, subjectId: e.target.value }))}
+                disabled={filteredSubjects.length === 0}
+                onChange={(e) => updateFilter("subjectId", e.target.value)}
               >
-                <option value="">All Subjects</option>
-                {subjects.map((s) => <option key={s.id} value={s.id}>{s.code} - {s.name}</option>)}
+                {filteredSubjects.length === 0 ? (
+                  <option value="">No matching subjects</option>
+                ) : (
+                  <>
+                    <option value="">All Subjects</option>
+                    {filteredSubjects.map((s) => <option key={s.id} value={s.id}>{s.code} - {s.name}</option>)}
+                  </>
+                )}
               </select>
             </>
           )}
           <select
             className="form-input"
             value={filters.projectId}
-            onChange={(e) => setFilters((f) => ({ ...f, projectId: e.target.value }))}
+            disabled={filteredProjects.length === 0}
+            onChange={(e) => updateFilter("projectId", e.target.value)}
           >
-            <option value="">All Projects</option>
-            {projects.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
+            {filteredProjects.length === 0 ? (
+              <option value="">No matching projects</option>
+            ) : (
+              <>
+                <option value="">All Projects</option>
+                {filteredProjects.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
+              </>
+            )}
           </select>
           {!isMentor && (
             <select
               className="form-input"
               value={filters.attendanceType}
-              onChange={(e) => setFilters((f) => ({ ...f, attendanceType: e.target.value }))}
+              onChange={(e) => updateFilter("attendanceType", e.target.value)}
             >
               <option value="ALL">All Types (Daily &amp; Project)</option>
               <option value="DAILY">Daily Attendance</option>
@@ -1138,7 +1592,7 @@ function AttendanceHistoryTab({ years, semesters, subjects, projects, isMentor }
           <select
             className="form-input"
             value={filters.status}
-            onChange={(e) => setFilters((f) => ({ ...f, status: e.target.value }))}
+            onChange={(e) => updateFilter("status", e.target.value)}
           >
             <option value="">All Statuses</option>
             {Object.entries(ATTENDANCE_STATUS_META).map(([k, v]) => (
@@ -1149,14 +1603,14 @@ function AttendanceHistoryTab({ years, semesters, subjects, projects, isMentor }
             type="date"
             className="form-input"
             value={filters.startDate}
-            onChange={(e) => setFilters((f) => ({ ...f, startDate: e.target.value }))}
+            onChange={(e) => updateFilter("startDate", e.target.value)}
             title="Start Date (IST)"
           />
           <input
             type="date"
             className="form-input"
             value={filters.endDate}
-            onChange={(e) => setFilters((f) => ({ ...f, endDate: e.target.value }))}
+            onChange={(e) => updateFilter("endDate", e.target.value)}
             title="End Date (IST)"
           />
           <input
@@ -1164,10 +1618,26 @@ function AttendanceHistoryTab({ years, semesters, subjects, projects, isMentor }
             className="form-input"
             placeholder="Student name or roll..."
             value={filters.search}
-            onChange={(e) => setFilters((f) => ({ ...f, search: e.target.value }))}
+            onChange={(e) => updateFilter("search", e.target.value)}
           />
         </div>
       </div>
+
+      {historyError && (
+        <div
+          className="glass-card"
+          style={{
+            padding: "10px 14px",
+            marginBottom: 14,
+            borderColor: "rgba(239,68,68,0.35)",
+            background: "rgba(239,68,68,0.08)",
+            color: "#fca5a5",
+            fontSize: "0.82rem",
+          }}
+        >
+          {historyError}
+        </div>
+      )}
 
       <div className="glass-card" style={{ padding: 0, overflow: "hidden" }}>
         {loading ? (
@@ -1278,42 +1748,125 @@ function AttendanceHistoryTab({ years, semesters, subjects, projects, isMentor }
 
 /* ── TAB 4: REPORTS & ANALYTICS ───────────────────────────────────────────── */
 
-function AttendanceReportsTab({ years, semesters, subjects, projects, isMentor }) {
+function AttendanceReportsTab({ years, semesters, subjects, projects, isMentor, user }) {
+  const isFaculty = user?.role === "FACULTY";
   const [reportType, setReportType] = useState(isMentor ? "meeting" : "daily");
   const [filters, setFilters] = useState({
     academicYearId: "",
     semesterId: "",
     subjectId: "",
     projectId: "",
+    studentId: "",
+    attendanceType: "",
     month: "",
     startDate: "",
     endDate: "",
   });
+  const [reportStudents, setReportStudents] = useState([]);
+  const [loadingStudents, setLoadingStudents] = useState(false);
   const [report, setReport] = useState(null);
+  const [reportError, setReportError] = useState("");
   const [loading, setLoading] = useState(false);
   const [exporting, setExporting] = useState(false);
+  const reportReqRef = useRef(0);
+  const studentsReqRef = useRef(0);
+
+  const filteredSemesters = useMemo(
+    () => getFilteredSemesters(semesters, years, filters.academicYearId),
+    [semesters, years, filters.academicYearId]
+  );
+
+  const filteredSubjects = useMemo(
+    () => getFilteredSubjects(subjects, filters.academicYearId, filters.semesterId),
+    [subjects, filters.academicYearId, filters.semesterId]
+  );
+
+  const filteredProjects = useMemo(
+    () =>
+      getFilteredProjects(
+        projects,
+        filters.academicYearId,
+        filters.semesterId,
+        filters.subjectId
+      ),
+    [projects, filters.academicYearId, filters.semesterId, filters.subjectId]
+  );
+
+  const updateFilter = (field, value) => {
+    setFilters((prev) =>
+      applyCascadingFilters(prev, field, value, { years, semesters, subjects, projects })
+    );
+  };
+
+  const handleReportTypeChange = (nextType) => {
+    setReportType(nextType);
+    setFilters((prev) => getCleanFiltersForReportType(prev, nextType));
+  };
+
+  const reportParams = useMemo(
+    () => buildReportRequestParams(reportType, filters),
+    [reportType, filters]
+  );
+
+  useEffect(() => {
+    if (reportType !== "student") {
+      setReportStudents([]);
+      return;
+    }
+    const reqId = ++studentsReqRef.current;
+    setLoadingStudents(true);
+    attendanceApi
+      .getReportStudents({
+        ...(filters.academicYearId && { academicYearId: filters.academicYearId }),
+        ...(filters.semesterId && { semesterId: filters.semesterId }),
+        ...(filters.subjectId && { subjectId: filters.subjectId }),
+        ...(filters.projectId && { projectId: filters.projectId }),
+      })
+      .then(({ data }) => {
+        if (reqId !== studentsReqRef.current) return;
+        const list = data || [];
+        setReportStudents(list);
+        if (filters.studentId && !list.some((s) => s.id === filters.studentId)) {
+          setFilters((prev) => ({ ...prev, studentId: "" }));
+        }
+      })
+      .catch(() => {
+        if (reqId === studentsReqRef.current) setReportStudents([]);
+      })
+      .finally(() => {
+        if (reqId === studentsReqRef.current) setLoadingStudents(false);
+      });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [reportType, filters.academicYearId, filters.semesterId, filters.subjectId, filters.projectId]);
 
   const loadReport = async () => {
+    const reqId = ++reportReqRef.current;
     setLoading(true);
+    setReportError("");
+    setReport(null);
     try {
-      const { data } = await attendanceApi.getReport({ reportType, ...filters });
+      const { data } = await attendanceApi.getReport(reportParams);
+      if (reqId !== reportReqRef.current) return;
       setReport(data);
     } catch (err) {
-      toast.error(apiErrorMessage(err));
+      if (reqId !== reportReqRef.current) return;
+      const msg = apiErrorMessage(err);
+      setReportError(msg);
+      toast.error(msg);
     } finally {
-      setLoading(false);
+      if (reqId === reportReqRef.current) setLoading(false);
     }
   };
 
   useEffect(() => {
     loadReport();
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [reportType, filters]);
+  }, [reportParams]);
 
   const handleExport = async (format) => {
     setExporting(true);
     try {
-      await attendanceApi.exportReport({ reportType, format, ...filters });
+      await attendanceApi.exportReport({ ...reportParams, format });
       toast.success(`Exported ${format.toUpperCase()} report.`);
     } catch (err) {
       toast.error(apiErrorMessage(err));
@@ -1323,8 +1876,40 @@ function AttendanceReportsTab({ years, semesters, subjects, projects, isMentor }
   };
 
   const allowedReports = isMentor
-    ? REPORT_TYPES.filter((r) => ["meeting", "project"].includes(r.value))
+    ? REPORT_TYPES.filter((r) => ["meeting", "project", "student"].includes(r.value))
     : REPORT_TYPES;
+
+  const allowedReportSubTypes = useMemo(() => {
+    if (reportType === "review") {
+      return [
+        { value: "", label: "All Reviews" },
+        { value: "REVIEW_1", label: "Review 1" },
+        { value: "REVIEW_2", label: "Review 2" },
+        { value: "FINAL_REVIEW", label: "Final Review" },
+      ];
+    }
+    if (reportType === "meeting") {
+      if (isMentor) return [{ value: "MENTOR_MEETING", label: "Mentor Meetings Only" }];
+      if (isFaculty) return [{ value: "FACULTY_MEETING", label: "Faculty Meetings Only" }];
+      return [
+        { value: "", label: "All Meetings" },
+        { value: "MENTOR_MEETING", label: "Mentor Meeting" },
+        { value: "FACULTY_MEETING", label: "Faculty Meeting" },
+      ];
+    }
+    if (reportType === "project" || reportType === "student") {
+      if (isMentor) return [{ value: "MENTOR_MEETING", label: "Mentor Meetings Only" }];
+      const opts = isFaculty
+        ? PROJECT_TYPE_OPTIONS.filter((t) => t.value !== "MENTOR_MEETING")
+        : PROJECT_TYPE_OPTIONS;
+      return [
+        { value: "", label: "All Authorized Types" },
+        ...(reportType === "student" ? [{ value: "DAILY", label: "Daily Attendance" }] : []),
+        ...opts,
+      ];
+    }
+    return [];
+  }, [reportType, isMentor, isFaculty]);
 
   return (
     <div>
@@ -1335,7 +1920,7 @@ function AttendanceReportsTab({ years, semesters, subjects, projects, isMentor }
             <select
               className="form-input"
               value={reportType}
-              onChange={(e) => setReportType(e.target.value)}
+              onChange={(e) => handleReportTypeChange(e.target.value)}
             >
               {allowedReports.map((r) => (
                 <option key={r.value} value={r.value}>{r.label}</option>
@@ -1350,9 +1935,9 @@ function AttendanceReportsTab({ years, semesters, subjects, projects, isMentor }
                 <select
                   className="form-input"
                   value={filters.academicYearId}
-                  onChange={(e) => setFilters((f) => ({ ...f, academicYearId: e.target.value }))}
+                  onChange={(e) => updateFilter("academicYearId", e.target.value)}
                 >
-                  <option value="">All Years</option>
+                  <option value="">All Academic Years</option>
                   {years.map((y) => <option key={y.id} value={y.id}>{y.label}</option>)}
                 </select>
               </div>
@@ -1361,10 +1946,21 @@ function AttendanceReportsTab({ years, semesters, subjects, projects, isMentor }
                 <select
                   className="form-input"
                   value={filters.semesterId}
-                  onChange={(e) => setFilters((f) => ({ ...f, semesterId: e.target.value }))}
+                  disabled={filteredSemesters.length === 0}
+                  onChange={(e) => updateFilter("semesterId", e.target.value)}
                 >
-                  <option value="">All Semesters</option>
-                  {semesters.map((s) => <option key={s.id} value={s.id}>Semester {s.number}</option>)}
+                  {filteredSemesters.length === 0 ? (
+                    <option value="">No semesters for selected year</option>
+                  ) : (
+                    <>
+                      <option value="">All Semesters</option>
+                      {filteredSemesters.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          {formatSemesterLabel(s, years, filters.academicYearId)}
+                        </option>
+                      ))}
+                    </>
+                  )}
                 </select>
               </div>
               <div className="form-group">
@@ -1372,10 +1968,17 @@ function AttendanceReportsTab({ years, semesters, subjects, projects, isMentor }
                 <select
                   className="form-input"
                   value={filters.subjectId}
-                  onChange={(e) => setFilters((f) => ({ ...f, subjectId: e.target.value }))}
+                  disabled={filteredSubjects.length === 0}
+                  onChange={(e) => updateFilter("subjectId", e.target.value)}
                 >
-                  <option value="">All Subjects</option>
-                  {subjects.map((s) => <option key={s.id} value={s.id}>{s.code} - {s.name}</option>)}
+                  {filteredSubjects.length === 0 ? (
+                    <option value="">No matching subjects</option>
+                  ) : (
+                    <>
+                      <option value="">All Subjects</option>
+                      {filteredSubjects.map((s) => <option key={s.id} value={s.id}>{s.code} - {s.name}</option>)}
+                    </>
+                  )}
                 </select>
               </div>
             </>
@@ -1386,12 +1989,63 @@ function AttendanceReportsTab({ years, semesters, subjects, projects, isMentor }
             <select
               className="form-input"
               value={filters.projectId}
-              onChange={(e) => setFilters((f) => ({ ...f, projectId: e.target.value }))}
+              disabled={filteredProjects.length === 0}
+              onChange={(e) => updateFilter("projectId", e.target.value)}
             >
-              <option value="">All Projects</option>
-              {projects.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
+              {filteredProjects.length === 0 ? (
+                <option value="">No matching projects</option>
+              ) : (
+                <>
+                  <option value="">All Projects</option>
+                  {filteredProjects.map((p) => <option key={p.id} value={p.id}>{p.title}</option>)}
+                </>
+              )}
             </select>
           </div>
+
+          {reportType === "student" && (
+            <div className="form-group">
+              <label className="form-label">Student</label>
+              <select
+                className="form-input"
+                value={filters.studentId}
+                disabled={loadingStudents || reportStudents.length === 0}
+                onChange={(e) => updateFilter("studentId", e.target.value)}
+              >
+                {loadingStudents ? (
+                  <option value="">Loading students...</option>
+                ) : reportStudents.length === 0 ? (
+                  <option value="">No authorized students</option>
+                ) : (
+                  <>
+                    <option value="">All Authorized Students</option>
+                    {reportStudents.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.enrollmentNumber} — {s.name}
+                      </option>
+                    ))}
+                  </>
+                )}
+              </select>
+            </div>
+          )}
+
+          {allowedReportSubTypes.length > 0 && (
+            <div className="form-group">
+              <label className="form-label">Attendance Type</label>
+              <select
+                className="form-input"
+                value={filters.attendanceType}
+                onChange={(e) => updateFilter("attendanceType", e.target.value)}
+              >
+                {allowedReportSubTypes.map((opt) => (
+                  <option key={opt.value || "ALL"} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+          )}
 
           {reportType === "monthly" ? (
             <div className="form-group">
@@ -1400,7 +2054,7 @@ function AttendanceReportsTab({ years, semesters, subjects, projects, isMentor }
                 type="month"
                 className="form-input"
                 value={filters.month}
-                onChange={(e) => setFilters((f) => ({ ...f, month: e.target.value }))}
+                onChange={(e) => updateFilter("month", e.target.value)}
               />
             </div>
           ) : (
@@ -1411,7 +2065,7 @@ function AttendanceReportsTab({ years, semesters, subjects, projects, isMentor }
                   type="date"
                   className="form-input"
                   value={filters.startDate}
-                  onChange={(e) => setFilters((f) => ({ ...f, startDate: e.target.value }))}
+                  onChange={(e) => updateFilter("startDate", e.target.value)}
                 />
               </div>
               <div className="form-group">
@@ -1420,7 +2074,7 @@ function AttendanceReportsTab({ years, semesters, subjects, projects, isMentor }
                   type="date"
                   className="form-input"
                   value={filters.endDate}
-                  onChange={(e) => setFilters((f) => ({ ...f, endDate: e.target.value }))}
+                  onChange={(e) => updateFilter("endDate", e.target.value)}
                 />
               </div>
             </>
@@ -1428,6 +2082,14 @@ function AttendanceReportsTab({ years, semesters, subjects, projects, isMentor }
         </div>
 
         <div className="flex items-center justify-end gap-2 mt-4">
+          <button
+            type="button"
+            className="btn btn-secondary btn-sm"
+            disabled={exporting || loading}
+            onClick={() => handleExport("csv")}
+          >
+            <FileText size={15} /> Export CSV
+          </button>
           <button
             type="button"
             className="btn btn-secondary btn-sm"
@@ -1452,6 +2114,22 @@ function AttendanceReportsTab({ years, semesters, subjects, projects, isMentor }
           {report.summary.map((s) => (
             <StatBox key={s.label} label={s.label} value={s.value} color="var(--white)" />
           ))}
+        </div>
+      )}
+
+      {reportError && (
+        <div
+          className="glass-card"
+          style={{
+            padding: "10px 14px",
+            marginBottom: 14,
+            borderColor: "rgba(239,68,68,0.35)",
+            background: "rgba(239,68,68,0.08)",
+            color: "#fca5a5",
+            fontSize: "0.82rem",
+          }}
+        >
+          {reportError}
         </div>
       )}
 
