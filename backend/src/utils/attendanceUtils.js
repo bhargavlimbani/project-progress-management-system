@@ -79,7 +79,17 @@ function formatIstDate(dateInput, timeZone = DEFAULT_TIMEZONE) {
 function parseIstDateWindow(dateInput, timeZone = DEFAULT_TIMEZONE) {
   let ymd = "";
   if (typeof dateInput === "string" && /^\d{4}-\d{2}-\d{2}$/.test(dateInput.trim())) {
-    ymd = dateInput.trim();
+    const raw = dateInput.trim();
+    const [y, m, d] = raw.split("-").map(Number);
+    const check = new Date(Date.UTC(y, m - 1, d));
+    if (
+      check.getUTCFullYear() !== y ||
+      check.getUTCMonth() + 1 !== m ||
+      check.getUTCDate() !== d
+    ) {
+      return null;
+    }
+    ymd = raw;
   } else {
     ymd = formatIstDateKey(dateInput, timeZone);
   }
@@ -112,7 +122,7 @@ function parseIstMonthWindow(monthStr) {
 }
 
 /**
- * Normalize either new `status` enum strings or legacy boolean `isPresent` inputs.
+ * Normalize either new `status` enum strings or legacy boolean `isPresent` inputs (lenient read helper).
  */
 function normalizeAttendanceStatus(status, isPresent) {
   if (typeof status === "string") {
@@ -123,6 +133,120 @@ function normalizeAttendanceStatus(status, isPresent) {
     return isPresent ? "PRESENT" : "ABSENT";
   }
   return "NOT_MARKED";
+}
+
+/**
+ * Strict status parser for write payloads: returns valid enum string or null if invalid/missing.
+ */
+function parseStrictAttendanceStatus(status, isPresent) {
+  if (status !== undefined && status !== null && String(status).trim() !== "") {
+    if (typeof status !== "string") return null;
+    const upper = status.trim().toUpperCase();
+    return VALID_ATTENDANCE_STATUSES.includes(upper) ? upper : null;
+  }
+  if (typeof isPresent === "boolean") {
+    return isPresent ? "PRESENT" : "ABSENT";
+  }
+  return null;
+}
+
+/**
+ * Validate submitted attendance payload rows (non-empty, valid statuses, no duplicate studentId).
+ */
+function validateSubmittedAttendanceRecords(records) {
+  if (!Array.isArray(records) || records.length === 0) {
+    return { valid: false, message: "records array is required and cannot be empty." };
+  }
+  const seen = new Set();
+  const normalized = [];
+  for (let i = 0; i < records.length; i += 1) {
+    const r = records[i];
+    const sid = r && typeof r.studentId === "string" ? r.studentId.trim() : "";
+    if (!sid) {
+      return { valid: false, message: `records[${i}].studentId is required.` };
+    }
+    if (seen.has(sid)) {
+      return { valid: false, message: `Duplicate studentId "${sid}" in attendance submission.` };
+    }
+    seen.add(sid);
+
+    const parsedStatus = parseStrictAttendanceStatus(r.status, r.isPresent);
+    if (!parsedStatus) {
+      return {
+        valid: false,
+        message: `Invalid attendance status "${r.status}" for student "${sid}". Allowed values: ${VALID_ATTENDANCE_STATUSES.join(", ")}.`,
+      };
+    }
+
+    const remarks =
+      r.remarks !== undefined && r.remarks !== null && String(r.remarks).trim() !== ""
+        ? String(r.remarks).trim().slice(0, 500)
+        : null;
+
+    normalized.push({
+      studentId: sid,
+      status: parsedStatus,
+      remarks,
+      expectedUpdatedAt: r.expectedUpdatedAt ? String(r.expectedUpdatedAt) : null,
+    });
+  }
+  return { valid: true, items: normalized };
+}
+
+/**
+ * Deterministically classify a Meeting record as MENTOR_MEETING or FACULTY_MEETING
+ * purely from backend meeting/project ownership fields (never from caller role).
+ */
+function classifyMeetingAttendanceType(meeting) {
+  if (!meeting) return "FACULTY_MEETING";
+  const hasMentor = Boolean(meeting.mentorId);
+  const hasFaculty = Boolean(meeting.facultyId);
+  if (hasMentor && !hasFaculty) return "MENTOR_MEETING";
+  if (hasFaculty && !hasMentor) return "FACULTY_MEETING";
+
+  const conductorRole = meeting.conductedBy?.role || meeting.conductedByRole;
+  if (conductorRole === "MENTOR") return "MENTOR_MEETING";
+  if (conductorRole === "FACULTY" || conductorRole === "ADMIN") return "FACULTY_MEETING";
+
+  const conductorId = meeting.conductedById;
+  if (conductorId && meeting.project?.mentor?.userId && conductorId === meeting.project.mentor.userId) {
+    return "MENTOR_MEETING";
+  }
+  if (conductorId && meeting.project?.faculty?.userId && conductorId === meeting.project.faculty.userId) {
+    return "FACULTY_MEETING";
+  }
+
+  return hasMentor ? "MENTOR_MEETING" : "FACULTY_MEETING";
+}
+
+/**
+ * Infer default AttendanceType for a Presentation record.
+ */
+function inferReviewTypeFromPresentation(pres) {
+  const title = String(pres?.title || "").toLowerCase();
+  if (pres?.type === "FINAL" || /\bfinal\b/i.test(title)) return "FINAL_REVIEW";
+  if (/\breview\s*2\b|\br2\b|\bphase\s*2\b/i.test(title)) return "REVIEW_2";
+  if (/\breview\s*1\b|\br1\b|\bphase\s*1\b/i.test(title)) return "REVIEW_1";
+  return "REVIEW_1";
+}
+
+/**
+ * Compute allowed review attendanceType(s) for a Presentation, respecting explicit title/type hints
+ * and any existing recorded attendance type (preventing multi-type duplicates per scheduled event).
+ */
+function getAllowedReviewTypesForPresentation(pres, lockedType = null) {
+  if (lockedType && ["REVIEW_1", "REVIEW_2", "FINAL_REVIEW"].includes(lockedType)) {
+    return [lockedType];
+  }
+  const title = String(pres?.title || "");
+  const hasR1 = /\breview\s*1\b|\br1\b|\bphase\s*1\b/i.test(title);
+  const hasR2 = /\breview\s*2\b|\br2\b|\bphase\s*2\b/i.test(title);
+  const hasFinal = pres?.type === "FINAL" || /\bfinal\b/i.test(title);
+
+  if (hasFinal && !hasR1 && !hasR2) return ["FINAL_REVIEW"];
+  if (hasR1 && !hasR2 && !hasFinal) return ["REVIEW_1"];
+  if (hasR2 && !hasR1 && !hasFinal) return ["REVIEW_2"];
+  return ["REVIEW_1", "REVIEW_2", "FINAL_REVIEW"];
 }
 
 function statusToLegacyBoolean(status) {
@@ -195,13 +319,15 @@ async function loadAttendanceSettings(prismaClient) {
 
     const moduleEnabled = map.ATTENDANCE_ENABLED === "true";
     const dailyEnabled =
-      map.DAILY_ATTENDANCE_ENABLED !== undefined
+      moduleEnabled &&
+      (map.DAILY_ATTENDANCE_ENABLED !== undefined
         ? map.DAILY_ATTENDANCE_ENABLED === "true"
-        : moduleEnabled;
+        : true);
     const projectEnabled =
-      map.PROJECT_ATTENDANCE_ENABLED !== undefined
+      moduleEnabled &&
+      (map.PROJECT_ATTENDANCE_ENABLED !== undefined
         ? map.PROJECT_ATTENDANCE_ENABLED === "true"
-        : moduleEnabled;
+        : true);
     const minIdea = Math.max(0, Math.min(100, Number(map.MIN_ATTENDANCE_FOR_IDEA || 0) || 0));
     const leavePolicy = VALID_LEAVE_POLICIES.includes(map.ATTENDANCE_LEAVE_POLICY)
       ? map.ATTENDANCE_LEAVE_POLICY
@@ -213,13 +339,38 @@ async function loadAttendanceSettings(prismaClient) {
       PROJECT_ATTENDANCE_ENABLED: projectEnabled,
       MIN_ATTENDANCE_FOR_IDEA: minIdea,
       ATTENDANCE_LEAVE_POLICY: leavePolicy,
-      ATTENDANCE_NOTIFY_ABSENT: map.ATTENDANCE_NOTIFY_ABSENT === "true",
-      ATTENDANCE_NOTIFY_LOW: map.ATTENDANCE_NOTIFY_LOW === "true",
-      ATTENDANCE_NOTIFY_PROJECT: map.ATTENDANCE_NOTIFY_PROJECT === "true",
+      ATTENDANCE_NOTIFY_ABSENT: moduleEnabled && map.ATTENDANCE_NOTIFY_ABSENT === "true",
+      ATTENDANCE_NOTIFY_LOW: moduleEnabled && map.ATTENDANCE_NOTIFY_LOW === "true",
+      ATTENDANCE_NOTIFY_PROJECT: moduleEnabled && map.ATTENDANCE_NOTIFY_PROJECT === "true",
     };
   } catch {
     return defaults;
   }
+}
+
+/**
+ * Normalize filter query params across history, report preview, and PDF/XLSX/CSV exports
+ * so blank strings never diverge between preview and download requests.
+ */
+function normalizeAttendanceFilters(query = {}) {
+  const clean = (v) => {
+    if (v === undefined || v === null) return undefined;
+    const s = String(v).trim();
+    return s === "" ? undefined : s;
+  };
+  return {
+    academicYearId: clean(query.academicYearId),
+    semesterId: clean(query.semesterId),
+    subjectId: clean(query.subjectId),
+    projectId: clean(query.projectId),
+    studentId: clean(query.studentId),
+    attendanceType: clean(query.attendanceType),
+    status: clean(query.status),
+    month: clean(query.month),
+    startDate: clean(query.startDate),
+    endDate: clean(query.endDate),
+    search: clean(query.search),
+  };
 }
 
 module.exports = {
@@ -235,7 +386,13 @@ module.exports = {
   parseIstDateWindow,
   parseIstMonthWindow,
   normalizeAttendanceStatus,
+  parseStrictAttendanceStatus,
+  validateSubmittedAttendanceRecords,
+  classifyMeetingAttendanceType,
+  inferReviewTypeFromPresentation,
+  getAllowedReviewTypesForPresentation,
   statusToLegacyBoolean,
   computeAttendanceStats,
   loadAttendanceSettings,
+  normalizeAttendanceFilters,
 };

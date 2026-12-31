@@ -257,6 +257,7 @@ export const attendanceApi = {
   getAuditLogs: (params) => api.get("/attendance/audit-logs", { params }),
   getMy: (params) => api.get("/attendance/my", { params }),
   getReport: (params) => api.get("/attendance/reports", { params }),
+  getReportStudents: (params) => api.get("/attendance/report-students", { params }),
   exportReport: (params) =>
     downloadFile("/attendance/reports/export", {
       params,

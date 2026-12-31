@@ -65,7 +65,7 @@ async function getSemesters(req, res, next) {
     const where = academicYearId ? { academicYearId } : {};
     const semesters = await prisma.semester.findMany({
       where,
-      orderBy: { number: "asc" },
+      orderBy: [{ academicYear: { label: "desc" } }, { number: "asc" }],
       include: {
         academicYear: true,
         _count: { select: { students: true, subjects: true } },

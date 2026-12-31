@@ -14,6 +14,7 @@ const {
   getMyAttendance,
   getAttendanceReport,
   exportAttendanceReport,
+  getReportStudents,
   getManualAttendanceWhatsAppLink,
 } = require("../controllers/attendance.controller");
 
@@ -26,6 +27,7 @@ router.get("/my", authorize("STUDENT"), getMyAttendance);
 // Reports & exports (role-scoped inside controller & service)
 router.get("/reports/export", exportAttendanceReport);
 router.get("/reports", getAttendanceReport);
+router.get("/report-students", authorize("ADMIN", "FACULTY", "MENTOR"), getReportStudents);
 
 // History & audit trails (role-scoped)
 router.get("/history", getAttendanceHistory);

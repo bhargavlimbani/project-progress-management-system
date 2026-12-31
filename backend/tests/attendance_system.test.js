@@ -117,8 +117,14 @@ test("RBAC & Cohort Validation: Faculty subject check, Mentor meeting isolation,
   const origStudentFindMany = prisma.student.findMany;
   const origPresentationFind = prisma.presentation.findUnique;
   const origMeetingFind = prisma.meeting.findUnique;
+  const origSettingFind = prisma.systemSetting.findMany;
 
   try {
+    prisma.systemSetting.findMany = async () => [
+      { key: "ATTENDANCE_ENABLED", value: "true" },
+      { key: "DAILY_ATTENDANCE_ENABLED", value: "true" },
+      { key: "PROJECT_ATTENDANCE_ENABLED", value: "true" },
+    ];
     // Student blocked at route-guard level from marking endpoints
     const mwRes = await invokeHandler(authorize("ADMIN", "FACULTY"), {
       user: { id: "stu-1", role: "STUDENT" },
@@ -180,6 +186,7 @@ test("RBAC & Cohort Validation: Faculty subject check, Mentor meeting isolation,
     prisma.student.findMany = origStudentFindMany;
     prisma.presentation.findUnique = origPresentationFind;
     prisma.meeting.findUnique = origMeetingFind;
+    prisma.systemSetting.findMany = origSettingFind;
   }
 });
 
@@ -371,7 +378,10 @@ test("Project Attendance: Multiple sessions on same date, COMPLETED meetings sta
   const projectAttStore = new Map();
 
   try {
-    prisma.systemSetting.findMany = async () => [];
+    prisma.systemSetting.findMany = async () => [
+      { key: "ATTENDANCE_ENABLED", value: "true" },
+      { key: "PROJECT_ATTENDANCE_ENABLED", value: "true" },
+    ];
     prisma.activityLog.create = async () => ({});
     prisma.mentor.findUnique = async () => ({ id: "men-1" });
 

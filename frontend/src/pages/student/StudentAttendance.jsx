@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import toast from "react-hot-toast";
 import {
   UserCheck,
@@ -26,10 +26,14 @@ export default function StudentAttendance() {
   });
   const [data, setData] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState("");
   const [downloading, setDownloading] = useState(false);
+  const loadReqRef = useRef(0);
 
   const load = async () => {
+    const reqId = ++loadReqRef.current;
     setLoading(true);
+    setError("");
     try {
       const params = {
         ...(filters.subjectId && { subjectId: filters.subjectId }),
@@ -38,11 +42,15 @@ export default function StudentAttendance() {
         ...(filters.endDate && { endDate: filters.endDate }),
       };
       const { data: res } = await attendanceApi.getMy(params);
+      if (reqId !== loadReqRef.current) return;
       setData(res);
     } catch (err) {
-      toast.error(apiErrorMessage(err));
+      if (reqId !== loadReqRef.current) return;
+      const msg = apiErrorMessage(err);
+      setError(msg);
+      toast.error(msg);
     } finally {
-      setLoading(false);
+      if (reqId === loadReqRef.current) setLoading(false);
     }
   };
 
@@ -58,6 +66,7 @@ export default function StudentAttendance() {
         reportType: "student",
         format,
         ...(filters.subjectId && { subjectId: filters.subjectId }),
+        ...(filters.attendanceType !== "ALL" && { attendanceType: filters.attendanceType }),
         ...(filters.startDate && { startDate: filters.startDate }),
         ...(filters.endDate && { endDate: filters.endDate }),
       });
@@ -139,6 +148,19 @@ export default function StudentAttendance() {
               </strong>
               <span style={{ color: "var(--slate-400)", marginLeft: 10 }}>
                 Leave policy: {eligibility.leavePolicy || "EXCLUDE"} · Daily and Project percentages are calculated separately.
+                {Array.isArray(eligibility.projectEligibility) && eligibility.projectEligibility.length > 0 && (
+                  <>
+                    {" "}
+                    Project subject check:{" "}
+                    {eligibility.projectEligibility
+                      .map(
+                        (pe) =>
+                          `${pe.projectTitle} (${pe.subjectCode}: ${pe.hasRecords ? `${pe.percentage}%` : "No Records"})`
+                      )
+                      .join(", ")}
+                    .
+                  </>
+                )}
               </span>
             </div>
           </div>
@@ -206,6 +228,22 @@ export default function StudentAttendance() {
           </div>
         </div>
       </div>
+
+      {error && (
+        <div
+          className="glass-card"
+          style={{
+            padding: "10px 14px",
+            marginBottom: 16,
+            borderColor: "rgba(239,68,68,0.35)",
+            background: "rgba(239,68,68,0.08)",
+            color: "#fca5a5",
+            fontSize: "0.84rem",
+          }}
+        >
+          {error}
+        </div>
+      )}
 
       {loading ? (
         <div className="glass-card" style={{ padding: 48, textAlign: "center" }}>

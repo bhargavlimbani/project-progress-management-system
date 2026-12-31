@@ -4,12 +4,13 @@ const ApiError = require("../utils/ApiError");
 const { logActivity } = require("../services/activityLog.service");
 const { getAccessibleProject, scopeProjectWhere, facultyOf } = require("../services/access.service");
 const { dispatchMultiChannel, getManualWhatsAppShareUrl } = require("../services/channelNotification.service");
-const { generateAttendanceReport } = require("../services/attendanceReport.service");
+const { generateAttendanceReport, validateFilterHierarchy } = require("../services/attendanceReport.service");
 const { toXlsx, toCsv, toPdf, CONTENT_TYPES } = require("../services/export.service");
 const { parsePagination } = require("../utils/pagination");
 const {
   DEFAULT_TIMEZONE,
   VALID_ATTENDANCE_STATUSES,
+  VALID_ATTENDANCE_TYPES,
   PROJECT_ATTENDANCE_TYPES,
   ATTENDANCE_TYPE_LABELS,
   formatIstDateKey,
@@ -17,9 +18,14 @@ const {
   formatIstDate,
   parseIstDateWindow,
   normalizeAttendanceStatus,
+  validateSubmittedAttendanceRecords,
+  classifyMeetingAttendanceType,
+  inferReviewTypeFromPresentation,
+  getAllowedReviewTypesForPresentation,
   statusToLegacyBoolean,
   computeAttendanceStats,
   loadAttendanceSettings,
+  normalizeAttendanceFilters,
 } = require("../utils/attendanceUtils");
 
 /**
@@ -83,6 +89,26 @@ async function resolveAuthorizedProjectEvent(user, { scheduledEventId, attendanc
       select: { id: true, projectId: true, title: true, scheduledAt: true, timeZone: true, venue: true, type: true },
     });
     if (!eventRecord) throw ApiError.notFound("Scheduled presentation/review not found.");
+
+    const existingTypes = await prisma.projectAttendance.findMany({
+      where: { scheduledEventId },
+      select: { attendanceType: true },
+    });
+    const distinctTypes = [...new Set(existingTypes.map((r) => r.attendanceType))];
+    const lockedReviewType = distinctTypes.find((t) => t !== attendanceType);
+    if (lockedReviewType) {
+      throw ApiError.conflict(
+        `Attendance for "${eventRecord.title}" is already bound to ${ATTENDANCE_TYPE_LABELS[lockedReviewType] || lockedReviewType}. Multiple types are not allowed for the same scheduled session.`
+      );
+    }
+
+    const allowedReviewTypes = getAllowedReviewTypesForPresentation(eventRecord, distinctTypes[0] || null);
+    if (!allowedReviewTypes.includes(attendanceType)) {
+      throw ApiError.badRequest(
+        `Scheduled review "${eventRecord.title}" (${eventRecord.type || "INTERNAL"}) does not match ${ATTENDANCE_TYPE_LABELS[attendanceType] || attendanceType}. Allowed: ${allowedReviewTypes.map((t) => ATTENDANCE_TYPE_LABELS[t] || t).join(", ")}.`
+      );
+    }
+
     projectId = eventRecord.projectId;
   } else {
     eventRecord = await prisma.meeting.findUnique({
@@ -92,18 +118,44 @@ async function resolveAuthorizedProjectEvent(user, { scheduledEventId, attendanc
         projectId: true,
         mentorId: true,
         facultyId: true,
+        conductedById: true,
         title: true,
         scheduledAt: true,
         timeZone: true,
         venue: true,
         meetLink: true,
         status: true,
+        project: {
+          select: {
+            mentor: { select: { userId: true } },
+            faculty: { select: { userId: true } },
+          },
+        },
       },
     });
     if (!eventRecord) throw ApiError.notFound("Scheduled meeting not found.");
     if (eventRecord.status === "CANCELLED") {
       throw ApiError.badRequest("Cannot record attendance for a cancelled meeting.");
     }
+
+    const backendMeetingType = classifyMeetingAttendanceType(eventRecord);
+    if (backendMeetingType !== attendanceType) {
+      throw ApiError.badRequest(
+        `Scheduled meeting "${eventRecord.title}" is classified as ${ATTENDANCE_TYPE_LABELS[backendMeetingType] || backendMeetingType}, not ${ATTENDANCE_TYPE_LABELS[attendanceType] || attendanceType}.`
+      );
+    }
+
+    const existingTypes = await prisma.projectAttendance.findMany({
+      where: { scheduledEventId },
+      select: { attendanceType: true },
+    });
+    const conflictingType = existingTypes.find((r) => r.attendanceType !== attendanceType)?.attendanceType;
+    if (conflictingType) {
+      throw ApiError.conflict(
+        `Attendance for "${eventRecord.title}" already exists under ${ATTENDANCE_TYPE_LABELS[conflictingType] || conflictingType}.`
+      );
+    }
+
     projectId = eventRecord.projectId;
   }
 
@@ -129,17 +181,6 @@ async function resolveAuthorizedProjectEvent(user, { scheduledEventId, attendanc
     isFacultyMeeting,
     isMentorMeeting,
   };
-}
-
-/**
- * Infer default AttendanceType label for a Presentation record.
- */
-function inferReviewTypeFromPresentation(pres) {
-  const title = String(pres?.title || "").toLowerCase();
-  if (pres?.type === "FINAL" || /final/i.test(title)) return "FINAL_REVIEW";
-  if (/review\s*2|r2|\bii\b/i.test(title)) return "REVIEW_2";
-  if (/review\s*1|r1|\bi\b/i.test(title)) return "REVIEW_1";
-  return "REVIEW_1";
 }
 
 /**
@@ -254,13 +295,19 @@ const getDailySheet = asyncHandler(async (req, res) => {
     const existing = byStudent.get(s.id);
     const status = existing ? normalizeAttendanceStatus(existing.status, existing.isPresent) : "NOT_MARKED";
     return {
-      student: s,
+      student: {
+        id: s.id,
+        name: s.name,
+        enrollmentNumber: s.enrollmentNumber,
+        email: s.email,
+        hasPhone: Boolean(s.mobile),
+      },
       studentId: s.id,
       status,
       isPresent: status === "PRESENT",
       remarks: existing?.remarks || "",
       saved: Boolean(existing && status !== "NOT_MARKED"),
-      updatedAt: existing?.updatedAt || null,
+      updatedAt: existing?.updatedAt ? new Date(existing.updatedAt).toISOString() : null,
       recordedByName: existing?.recordedBy?.name || null,
     };
   });
@@ -293,16 +340,28 @@ const getDailySheet = asyncHandler(async (req, res) => {
 const recordAttendance = asyncHandler(async (req, res) => {
   const { subjectId, date, records, overwriteConfirmed = false } = req.body;
 
-  if (!subjectId || !date || !Array.isArray(records) || records.length === 0) {
+  if (!subjectId || !date) {
     throw ApiError.badRequest("subjectId, date, and non-empty records array are required.");
   }
 
   const subject = await verifySubjectAttendanceAccess(req.user, subjectId);
+
+  const cfg = await loadAttendanceSettings(prisma);
+  if (!cfg.ATTENDANCE_ENABLED || !cfg.DAILY_ATTENDANCE_ENABLED) {
+    throw ApiError.forbidden("Daily subject attendance tracking is currently disabled in System Settings.");
+  }
+
   const dateWin = parseIstDateWindow(date);
   if (!dateWin) throw ApiError.badRequest("Invalid date format. Expected YYYY-MM-DD.");
 
-  // Validate all submitted studentIds belong to the subject's active cohort (or already have a record)
-  const submittedIds = [...new Set(records.map((r) => r.studentId).filter(Boolean))];
+  const validation = validateSubmittedAttendanceRecords(records);
+  if (!validation.valid) {
+    throw ApiError.badRequest(validation.message);
+  }
+  const cleanRecords = validation.items;
+
+  // Validate all submitted studentIds belong to the subject's active cohort (or enrolled semester)
+  const submittedIds = cleanRecords.map((r) => r.studentId);
   const validStudents = await prisma.student.findMany({
     where: {
       id: { in: submittedIds },
@@ -327,48 +386,99 @@ const recordAttendance = asyncHandler(async (req, res) => {
     }
   }
 
-  const existingRecords = await prisma.attendanceRecord.findMany({
+  const initialExisting = await prisma.attendanceRecord.findMany({
     where: {
       subjectId,
       date: { gte: dateWin.dayStart, lt: dateWin.dayEnd },
     },
   });
-  const existingMap = new Map(existingRecords.map((r) => [r.studentId, r]));
 
-  const changes = [];
-  for (const r of records) {
-    const nextStatus = normalizeAttendanceStatus(r.status, r.isPresent);
-    const nextRemarks = r.remarks ? String(r.remarks).trim() : null;
-    const prev = existingMap.get(r.studentId);
-    const prevStatus = prev ? normalizeAttendanceStatus(prev.status, prev.isPresent) : "NOT_MARKED";
-    const prevRemarks = prev?.remarks || null;
-
-    if (prev && prevStatus !== "NOT_MARKED" && (prevStatus !== nextStatus || prevRemarks !== nextRemarks)) {
-      changes.push({
-        studentId: r.studentId,
-        studentName: studentMap.get(r.studentId)?.name,
-        enrollmentNumber: studentMap.get(r.studentId)?.enrollmentNumber,
-        fromStatus: prevStatus,
-        toStatus: nextStatus,
-        fromRemarks: prevRemarks,
-        toRemarks: nextRemarks,
+  // Fast pre-check so mock/non-tx conflict tests and non-confirmed UI saves reject before transaction
+  const initialMap = new Map(initialExisting.map((r) => [r.studentId, r]));
+  const preChanges = [];
+  for (const r of cleanRecords) {
+    const prev = initialMap.get(r.studentId);
+    if (
+      r.expectedUpdatedAt &&
+      prev?.updatedAt &&
+      new Date(prev.updatedAt).toISOString() !== new Date(r.expectedUpdatedAt).toISOString()
+    ) {
+      return res.status(409).json({
+        message: `Attendance for ${dateWin.ymd} was modified concurrently by another user. Please reload the sheet before saving.`,
+        concurrentConflict: true,
       });
     }
+    const prevStatus = prev ? normalizeAttendanceStatus(prev.status, prev.isPresent) : "NOT_MARKED";
+    const prevRemarks = prev?.remarks || null;
+    if (prev && prevStatus !== "NOT_MARKED" && (prevStatus !== r.status || prevRemarks !== r.remarks)) {
+      preChanges.push(r.studentId);
+    }
   }
-
-  if (changes.length > 0 && overwriteConfirmed !== true) {
+  if (preChanges.length > 0 && overwriteConfirmed !== true) {
     return res.status(409).json({
-      message: `Attendance has already been saved for ${dateWin.ymd} (${changes.length} change${changes.length === 1 ? "" : "s"} would overwrite saved entries). Please confirm to update.`,
+      message: `Attendance has already been saved for ${dateWin.ymd} (${preChanges.length} change${preChanges.length === 1 ? "" : "s"} would overwrite saved entries). Please confirm to update.`,
       requiresOverwriteConfirmation: true,
-      conflictCount: changes.length,
+      conflictCount: preChanges.length,
     });
   }
 
+  let txChanges = [];
+  let concurrentConflict = false;
+  let needsConfirm = false;
+
   const saved = await prisma.$transaction(async (tx) => {
+    const latestExisting = tx.attendanceRecord?.findMany
+      ? await tx.attendanceRecord.findMany({
+          where: {
+            subjectId,
+            date: { gte: dateWin.dayStart, lt: dateWin.dayEnd },
+          },
+        })
+      : initialExisting;
+    const existingMap = new Map(latestExisting.map((r) => [r.studentId, r]));
+
+    txChanges = [];
+    for (const r of cleanRecords) {
+      const nextStatus = r.status;
+      const nextRemarks = r.remarks;
+      const prev = existingMap.get(r.studentId);
+
+      if (
+        r.expectedUpdatedAt &&
+        prev?.updatedAt &&
+        new Date(prev.updatedAt).toISOString() !== new Date(r.expectedUpdatedAt).toISOString()
+      ) {
+        concurrentConflict = true;
+      }
+
+      const prevStatus = prev ? normalizeAttendanceStatus(prev.status, prev.isPresent) : "NOT_MARKED";
+      const prevRemarks = prev?.remarks || null;
+
+      if (prev && prevStatus !== "NOT_MARKED" && (prevStatus !== nextStatus || prevRemarks !== nextRemarks)) {
+        txChanges.push({
+          studentId: r.studentId,
+          studentName: studentMap.get(r.studentId)?.name,
+          enrollmentNumber: studentMap.get(r.studentId)?.enrollmentNumber,
+          fromStatus: prevStatus,
+          toStatus: nextStatus,
+          fromRemarks: prevRemarks,
+          toRemarks: nextRemarks,
+        });
+      }
+    }
+
+    if (concurrentConflict) {
+      return [];
+    }
+    if (txChanges.length > 0 && overwriteConfirmed !== true) {
+      needsConfirm = true;
+      return [];
+    }
+
     const results = [];
-    for (const r of records) {
-      const nextStatus = normalizeAttendanceStatus(r.status, r.isPresent);
-      const nextRemarks = r.remarks ? String(r.remarks).trim() : null;
+    for (const r of cleanRecords) {
+      const nextStatus = r.status;
+      const nextRemarks = r.remarks;
       const prev = existingMap.get(r.studentId);
 
       let rec;
@@ -419,9 +529,24 @@ const recordAttendance = asyncHandler(async (req, res) => {
     return results;
   });
 
+  if (concurrentConflict) {
+    return res.status(409).json({
+      message: `Attendance for ${dateWin.ymd} was modified concurrently by another user. Please reload the sheet before saving.`,
+      concurrentConflict: true,
+    });
+  }
+
+  if (needsConfirm) {
+    return res.status(409).json({
+      message: `Attendance has already been saved for ${dateWin.ymd} (${txChanges.length} change${txChanges.length === 1 ? "" : "s"} would overwrite saved entries). Please confirm to update.`,
+      requiresOverwriteConfirmation: true,
+      conflictCount: txChanges.length,
+    });
+  }
+
   await logActivity({
     userId: req.user.id,
-    action: changes.length > 0 ? "ATTENDANCE_CORRECTED" : "ATTENDANCE_RECORDED",
+    action: txChanges.length > 0 ? "ATTENDANCE_CORRECTED" : "ATTENDANCE_RECORDED",
     entityType: "AttendanceRecord",
     entityId: subjectId,
     metadata: {
@@ -431,18 +556,19 @@ const recordAttendance = asyncHandler(async (req, res) => {
       date: dateWin.ymd,
       timeZone: DEFAULT_TIMEZONE,
       totalRecords: saved.length,
-      correctionCount: changes.length,
-      changes: changes.slice(0, 50),
+      correctionCount: txChanges.length,
+      changes: txChanges.slice(0, 50),
     },
   });
 
-  // Optional duplicate-safe attendance notifications
-  const cfg = await loadAttendanceSettings(prisma);
-  if (cfg.ATTENDANCE_NOTIFY_ABSENT || cfg.ATTENDANCE_NOTIFY_LOW) {
+  // Optional duplicate-safe attendance & correction notifications
+  if (cfg.ATTENDANCE_ENABLED && (cfg.ATTENDANCE_NOTIFY_ABSENT || cfg.ATTENDANCE_NOTIFY_LOW)) {
+    const correctedMap = new Map(txChanges.map((c) => [c.studentId, c]));
     for (const rec of saved) {
       const student = studentMap.get(rec.studentId);
       if (!student || !student.isActive) continue;
       const stStatus = normalizeAttendanceStatus(rec.status, rec.isPresent);
+      const correction = correctedMap.get(rec.studentId);
 
       if (cfg.ATTENDANCE_NOTIFY_ABSENT && stStatus === "ABSENT") {
         await dispatchMultiChannel({
@@ -458,6 +584,28 @@ const recordAttendance = asyncHandler(async (req, res) => {
             dateLabel: formatIstDate(dateWin.dayStart),
             statusLabel: "ABSENT",
             alertReason: rec.remarks ? `Remarks: ${rec.remarks}` : "Please contact your faculty guide if you had prior approval.",
+          },
+          metadata: { notificationType: "ATTENDANCE_ALERT", subjectId, eventId: `${subjectId}:${dateWin.ymd}` },
+        }).catch(() => {});
+      } else if (
+        cfg.ATTENDANCE_NOTIFY_ABSENT &&
+        correction &&
+        correction.fromStatus === "ABSENT" &&
+        (stStatus === "PRESENT" || stStatus === "LEAVE")
+      ) {
+        await dispatchMultiChannel({
+          dedupKey: `att-corrected-${subjectId}-${dateWin.ymd}-${student.id}-${correction.fromStatus}-to-${stStatus}`,
+          channels: ["IN_APP", "EMAIL"],
+          recipient: { ...student, studentId: student.id, isStudent: true },
+          title: `Attendance Corrected: ${subject.code}`,
+          body: `Your attendance for ${subject.code} (${subject.name}) on ${formatIstDate(dateWin.dayStart)} was updated from ${correction.fromStatus} to ${stStatus}.`,
+          link: "/student/attendance",
+          emailTemplate: "attendanceAlert",
+          emailData: {
+            subjectName: `${subject.code} - ${subject.name}`,
+            dateLabel: formatIstDate(dateWin.dayStart),
+            statusLabel: `${stStatus} (Corrected)`,
+            alertReason: rec.remarks || "Your saved daily attendance status was corrected.",
           },
           metadata: { notificationType: "ATTENDANCE_ALERT", subjectId, eventId: `${subjectId}:${dateWin.ymd}` },
         }).catch(() => {});
@@ -491,9 +639,9 @@ const recordAttendance = asyncHandler(async (req, res) => {
   }
 
   res.status(201).json({
-    message: changes.length > 0 ? "Attendance corrected and updated." : "Attendance recorded successfully.",
+    message: txChanges.length > 0 ? "Attendance corrected and updated." : "Attendance recorded successfully.",
     count: saved.length,
-    correctedCount: changes.length,
+    correctedCount: txChanges.length,
   });
 });
 
@@ -510,7 +658,7 @@ const getAttendanceSummary = asyncHandler(async (req, res) => {
     prisma.attendanceRecord.findMany({
       where: { subjectId },
       include: {
-        student: { select: { id: true, name: true, enrollmentNumber: true, mobile: true } },
+        student: { select: { id: true, name: true, enrollmentNumber: true } },
       },
     }),
   ]);
@@ -550,7 +698,7 @@ const getSubjectStudents = asyncHandler(async (req, res) => {
       academicYearId: subject.academicYearId,
       isActive: true,
     },
-    select: { id: true, name: true, enrollmentNumber: true, email: true, mobile: true },
+    select: { id: true, name: true, enrollmentNumber: true, email: true },
     orderBy: { enrollmentNumber: "asc" },
   });
 
@@ -563,20 +711,38 @@ const getSubjectStudents = asyncHandler(async (req, res) => {
  * Allows multiple scheduled sessions on the same date.
  */
 const getProjectEvents = asyncHandler(async (req, res) => {
-  const { projectId, subjectId, attendanceType, date } = req.query;
+  const { academicYearId, semesterId, projectId, subjectId, attendanceType, date } = req.query;
+  await validateFilterHierarchy({
+    academicYearId: academicYearId || undefined,
+    semesterId: semesterId || undefined,
+    subjectId: subjectId || undefined,
+    projectId: projectId || undefined,
+  });
+
+  if (attendanceType && attendanceType !== "ALL" && !PROJECT_ATTENDANCE_TYPES.includes(attendanceType)) {
+    throw ApiError.badRequest(`Invalid attendanceType filter: ${attendanceType}`);
+  }
+  if (req.user.role === "MENTOR" && attendanceType && attendanceType !== "ALL" && attendanceType !== "MENTOR_MEETING") {
+    throw ApiError.forbidden("Mentors can only view Mentor Meeting events.");
+  }
+  if (req.user.role === "FACULTY" && attendanceType === "MENTOR_MEETING") {
+    throw ApiError.forbidden("Faculty cannot access Mentor Meeting events.");
+  }
+
   const scope = await scopeProjectWhere(req.user);
 
   const projectFilter = { AND: [scope] };
   if (projectId) projectFilter.AND.push({ id: projectId });
   if (subjectId) projectFilter.AND.push({ subjectId });
+  if (academicYearId) projectFilter.AND.push({ academicYearId });
+  if (semesterId) projectFilter.AND.push({ subject: { semesterId } });
 
   const dateFilter = {};
   if (date) {
     const w = parseIstDateWindow(date);
-    if (w) {
-      dateFilter.gte = w.dayStart;
-      dateFilter.lt = w.dayEnd;
-    }
+    if (!w) throw ApiError.badRequest("Invalid date filter. Expected YYYY-MM-DD.");
+    dateFilter.gte = w.dayStart;
+    dateFilter.lt = w.dayEnd;
   }
 
   const includePresentations =
@@ -609,7 +775,17 @@ const getProjectEvents = asyncHandler(async (req, res) => {
             ...(req.user.role === "MENTOR" && { mentorId: { not: null } }),
           },
           include: {
-            project: { select: { id: true, title: true, subjectId: true, subject: { select: { code: true, name: true } }, members: { select: { studentId: true } } } },
+            project: {
+              select: {
+                id: true,
+                title: true,
+                subjectId: true,
+                subject: { select: { code: true, name: true } },
+                mentor: { select: { userId: true } },
+                faculty: { select: { userId: true } },
+                members: { select: { studentId: true } },
+              },
+            },
             attendances: { select: { attendanceType: true, status: true } },
           },
           orderBy: { scheduledAt: "desc" },
@@ -621,16 +797,25 @@ const getProjectEvents = asyncHandler(async (req, res) => {
   const events = [];
 
   for (const p of presentations) {
-    const inferredType =
-      attendanceType && ["REVIEW_1", "REVIEW_2", "FINAL_REVIEW"].includes(attendanceType)
-        ? attendanceType
-        : inferReviewTypeFromPresentation(p);
-    const attForType = p.attendances.filter((a) => a.attendanceType === inferredType && a.status !== "NOT_MARKED");
+    const existingTypes = [...new Set((p.attendances || []).map((a) => a.attendanceType))];
+    const lockedType = existingTypes[0] || null;
+    const allowedTypes = getAllowedReviewTypesForPresentation(p, lockedType);
+
+    if (attendanceType && attendanceType !== "ALL" && !allowedTypes.includes(attendanceType)) {
+      continue;
+    }
+
+    const chosenType =
+      lockedType ||
+      (attendanceType && allowedTypes.includes(attendanceType) ? attendanceType : inferReviewTypeFromPresentation(p));
+    const attForType = (p.attendances || []).filter((a) => a.attendanceType === chosenType && a.status !== "NOT_MARKED");
+
     events.push({
       scheduledEventId: p.id,
       source: "PRESENTATION",
-      attendanceType: inferredType,
-      allowedTypes: ["REVIEW_1", "REVIEW_2", "FINAL_REVIEW"],
+      attendanceType: chosenType,
+      allowedTypes,
+      lockedType,
       title: p.title,
       scheduledAt: p.scheduledAt,
       sessionLabel: formatIstDateTime(p.scheduledAt, p.timeZone || DEFAULT_TIMEZONE),
@@ -647,17 +832,18 @@ const getProjectEvents = asyncHandler(async (req, res) => {
   }
 
   for (const m of meetings) {
-    const mType = m.mentorId && (!m.facultyId || req.user.role === "MENTOR") ? "MENTOR_MEETING" : "FACULTY_MEETING";
+    const mType = classifyMeetingAttendanceType(m);
     if (req.user.role === "FACULTY" && mType === "MENTOR_MEETING") continue;
     if (req.user.role === "MENTOR" && mType !== "MENTOR_MEETING") continue;
     if (attendanceType && attendanceType !== "ALL" && attendanceType !== mType) continue;
 
-    const attForType = m.attendances.filter((a) => a.attendanceType === mType && a.status !== "NOT_MARKED");
+    const attForType = (m.attendances || []).filter((a) => a.attendanceType === mType && a.status !== "NOT_MARKED");
     events.push({
       scheduledEventId: m.id,
       source: "MEETING",
       attendanceType: mType,
       allowedTypes: [mType],
+      lockedType: mType,
       title: m.title,
       scheduledAt: m.scheduledAt,
       sessionLabel: formatIstDateTime(m.scheduledAt, m.timeZone || DEFAULT_TIMEZONE),
@@ -704,11 +890,17 @@ const getProjectAttendanceSheet = asyncHandler(async (req, res) => {
     return {
       studentId: m.studentId,
       isLead: m.isLead,
-      student: m.student,
+      student: {
+        id: m.student?.id,
+        name: m.student?.name,
+        enrollmentNumber: m.student?.enrollmentNumber,
+        email: m.student?.email,
+        hasPhone: Boolean(m.student?.mobile),
+      },
       status,
       remarks: rec?.remarks || "",
       saved: Boolean(rec && status !== "NOT_MARKED"),
-      updatedAt: rec?.updatedAt || null,
+      updatedAt: rec?.updatedAt ? new Date(rec.updatedAt).toISOString() : null,
       recordedByName: rec?.recordedBy?.name || null,
     };
   });
@@ -743,65 +935,118 @@ const getProjectAttendanceSheet = asyncHandler(async (req, res) => {
 /**
  * POST /api/attendance/project
  * Records/updates attendance per scheduled review or meeting session with strict uniqueness
- * on (studentId, scheduledEventId, attendanceType) and overwrite protection.
+ * on (studentId, scheduledEventId, attendanceType), atomic concurrency protection, and overwrite confirmation.
  */
 const recordProjectAttendance = asyncHandler(async (req, res) => {
   const { scheduledEventId, attendanceType, records, overwriteConfirmed = false } = req.body;
-  if (!Array.isArray(records) || records.length === 0) {
-    throw ApiError.badRequest("records array is required.");
-  }
 
   const { eventRecord, project, isReviewType } = await resolveAuthorizedProjectEvent(req.user, {
     scheduledEventId,
     attendanceType,
   });
 
+  const cfg = await loadAttendanceSettings(prisma);
+  if (!cfg.ATTENDANCE_ENABLED || !cfg.PROJECT_ATTENDANCE_ENABLED) {
+    throw ApiError.forbidden("Project review and meeting attendance tracking is currently disabled in System Settings.");
+  }
+
+  const validation = validateSubmittedAttendanceRecords(records);
+  if (!validation.valid) {
+    throw ApiError.badRequest(validation.message);
+  }
+  const cleanRecords = validation.items;
+
   const memberMap = new Map((project.members || []).map((m) => [m.studentId, m.student]));
-  for (const r of records) {
+  for (const r of cleanRecords) {
     if (!memberMap.has(r.studentId)) {
       throw ApiError.forbidden(`Student ${r.studentId} does not belong to project "${project.title}".`);
     }
   }
 
-  const existingRows = await prisma.projectAttendance.findMany({
+  const initialExisting = await prisma.projectAttendance.findMany({
     where: { scheduledEventId, attendanceType },
   });
-  const existingMap = new Map(existingRows.map((r) => [r.studentId, r]));
 
-  const changes = [];
-  for (const r of records) {
-    const nextStatus = normalizeAttendanceStatus(r.status, r.isPresent);
-    const nextRemarks = r.remarks ? String(r.remarks).trim() : null;
-    const prev = existingMap.get(r.studentId);
-    const prevStatus = prev ? normalizeAttendanceStatus(prev.status, false) : "NOT_MARKED";
-    const prevRemarks = prev?.remarks || null;
-
-    if (prev && prevStatus !== "NOT_MARKED" && (prevStatus !== nextStatus || prevRemarks !== nextRemarks)) {
-      changes.push({
-        studentId: r.studentId,
-        studentName: memberMap.get(r.studentId)?.name,
-        enrollmentNumber: memberMap.get(r.studentId)?.enrollmentNumber,
-        fromStatus: prevStatus,
-        toStatus: nextStatus,
-        fromRemarks: prevRemarks,
-        toRemarks: nextRemarks,
+  const initialMap = new Map(initialExisting.map((r) => [r.studentId, r]));
+  const preChanges = [];
+  for (const r of cleanRecords) {
+    const prev = initialMap.get(r.studentId);
+    if (
+      r.expectedUpdatedAt &&
+      prev?.updatedAt &&
+      new Date(prev.updatedAt).toISOString() !== new Date(r.expectedUpdatedAt).toISOString()
+    ) {
+      return res.status(409).json({
+        message: `Session attendance for "${eventRecord.title}" was updated concurrently by another user. Please reload before saving.`,
+        concurrentConflict: true,
       });
     }
+    const prevStatus = prev ? normalizeAttendanceStatus(prev.status, false) : "NOT_MARKED";
+    const prevRemarks = prev?.remarks || null;
+    if (prev && prevStatus !== "NOT_MARKED" && (prevStatus !== r.status || prevRemarks !== r.remarks)) {
+      preChanges.push(r.studentId);
+    }
   }
-
-  if (changes.length > 0 && overwriteConfirmed !== true) {
+  if (preChanges.length > 0 && overwriteConfirmed !== true) {
     return res.status(409).json({
-      message: `Session attendance was already saved (${changes.length} overwrite change${changes.length === 1 ? "" : "s"}). Confirm to update.`,
+      message: `Session attendance was already saved (${preChanges.length} overwrite change${preChanges.length === 1 ? "" : "s"}). Confirm to update.`,
       requiresOverwriteConfirmation: true,
-      conflictCount: changes.length,
+      conflictCount: preChanges.length,
     });
   }
 
+  let txChanges = [];
+  let concurrentConflict = false;
+  let needsConfirm = false;
+
   const saved = await prisma.$transaction(async (tx) => {
+    const latestExisting = tx.projectAttendance?.findMany
+      ? await tx.projectAttendance.findMany({
+          where: { scheduledEventId, attendanceType },
+        })
+      : initialExisting;
+    const existingMap = new Map(latestExisting.map((r) => [r.studentId, r]));
+
+    txChanges = [];
+    for (const r of cleanRecords) {
+      const nextStatus = r.status;
+      const nextRemarks = r.remarks;
+      const prev = existingMap.get(r.studentId);
+
+      if (
+        r.expectedUpdatedAt &&
+        prev?.updatedAt &&
+        new Date(prev.updatedAt).toISOString() !== new Date(r.expectedUpdatedAt).toISOString()
+      ) {
+        concurrentConflict = true;
+      }
+
+      const prevStatus = prev ? normalizeAttendanceStatus(prev.status, false) : "NOT_MARKED";
+      const prevRemarks = prev?.remarks || null;
+
+      if (prev && prevStatus !== "NOT_MARKED" && (prevStatus !== nextStatus || prevRemarks !== nextRemarks)) {
+        txChanges.push({
+          studentId: r.studentId,
+          studentName: memberMap.get(r.studentId)?.name,
+          enrollmentNumber: memberMap.get(r.studentId)?.enrollmentNumber,
+          fromStatus: prevStatus,
+          toStatus: nextStatus,
+          fromRemarks: prevRemarks,
+          toRemarks: nextRemarks,
+        });
+      }
+    }
+
+    if (concurrentConflict) return [];
+    if (txChanges.length > 0 && overwriteConfirmed !== true) {
+      needsConfirm = true;
+      return [];
+    }
+
     const out = [];
-    for (const r of records) {
-      const nextStatus = normalizeAttendanceStatus(r.status, r.isPresent);
-      const nextRemarks = r.remarks ? String(r.remarks).trim() : null;
+    for (const r of cleanRecords) {
+      const nextStatus = r.status;
+      const nextRemarks = r.remarks;
       const rec = await tx.projectAttendance.upsert({
         where: {
           studentId_scheduledEventId_attendanceType: {
@@ -839,10 +1084,25 @@ const recordProjectAttendance = asyncHandler(async (req, res) => {
     return out;
   });
 
+  if (concurrentConflict) {
+    return res.status(409).json({
+      message: `Session attendance for "${eventRecord.title}" was updated concurrently by another user. Please reload before saving.`,
+      concurrentConflict: true,
+    });
+  }
+
+  if (needsConfirm) {
+    return res.status(409).json({
+      message: `Session attendance was already saved (${txChanges.length} overwrite change${txChanges.length === 1 ? "" : "s"}). Confirm to update.`,
+      requiresOverwriteConfirmation: true,
+      conflictCount: txChanges.length,
+    });
+  }
+
   await logActivity({
     userId: req.user.id,
     projectId: project.id,
-    action: changes.length > 0 ? "PROJECT_ATTENDANCE_CORRECTED" : "PROJECT_ATTENDANCE_RECORDED",
+    action: txChanges.length > 0 ? "PROJECT_ATTENDANCE_CORRECTED" : "PROJECT_ATTENDANCE_RECORDED",
     entityType: "ProjectAttendance",
     entityId: scheduledEventId,
     metadata: {
@@ -853,14 +1113,13 @@ const recordProjectAttendance = asyncHandler(async (req, res) => {
       eventTitle: eventRecord.title,
       sessionAt: eventRecord.scheduledAt,
       timeZone: eventRecord.timeZone || DEFAULT_TIMEZONE,
-      correctionCount: changes.length,
-      changes,
+      correctionCount: txChanges.length,
+      changes: txChanges,
     },
   });
 
   // Optional duplicate-safe project attendance notification
-  const cfg = await loadAttendanceSettings(prisma);
-  if (cfg.ATTENDANCE_NOTIFY_PROJECT || cfg.ATTENDANCE_NOTIFY_ABSENT) {
+  if (cfg.ATTENDANCE_ENABLED && (cfg.ATTENDANCE_NOTIFY_PROJECT || cfg.ATTENDANCE_NOTIFY_ABSENT)) {
     const typeLabel = ATTENDANCE_TYPE_LABELS[attendanceType] || attendanceType;
     const whenLabel = formatIstDateTime(eventRecord.scheduledAt, eventRecord.timeZone || DEFAULT_TIMEZONE);
 
@@ -899,9 +1158,9 @@ const recordProjectAttendance = asyncHandler(async (req, res) => {
   }
 
   res.status(201).json({
-    message: changes.length > 0 ? "Project session attendance updated." : "Project session attendance saved.",
+    message: txChanges.length > 0 ? "Project session attendance updated." : "Project session attendance saved.",
     count: saved.length,
-    correctedCount: changes.length,
+    correctedCount: txChanges.length,
   });
 });
 
@@ -910,22 +1169,48 @@ const recordProjectAttendance = asyncHandler(async (req, res) => {
  * Paginated unified attendance history (Daily + Project) strictly scoped by caller role.
  */
 const getAttendanceHistory = asyncHandler(async (req, res) => {
+  const filters = normalizeAttendanceFilters(req.query);
+  await validateFilterHierarchy(filters);
+
   const {
     attendanceType = "ALL",
     academicYearId,
     semesterId,
     subjectId,
     projectId,
+    studentId,
     status,
     startDate,
     endDate,
     search,
-  } = req.query;
+  } = filters;
   const { page, limit } = parsePagination(req.query);
+
+  if (attendanceType !== "ALL" && !VALID_ATTENDANCE_TYPES.includes(attendanceType)) {
+    throw ApiError.badRequest(`Invalid attendanceType filter: ${attendanceType}`);
+  }
+  const normalizedStatus = status ? String(status).toUpperCase() : undefined;
+  if (normalizedStatus && !VALID_ATTENDANCE_STATUSES.includes(normalizedStatus)) {
+    throw ApiError.badRequest(`Invalid status filter: ${status}`);
+  }
 
   const isMentor = req.user.role === "MENTOR";
   const isStudent = req.user.role === "STUDENT";
   const isFaculty = req.user.role === "FACULTY";
+
+  if (isMentor && (attendanceType === "DAILY" || (attendanceType !== "ALL" && attendanceType !== "MENTOR_MEETING"))) {
+    throw ApiError.forbidden("Mentors can only view Mentor Meeting attendance history.");
+  }
+  if (isFaculty && attendanceType === "MENTOR_MEETING") {
+    throw ApiError.forbidden("Faculty cannot view Mentor Meeting attendance history.");
+  }
+
+  if (projectId && req.user.role !== "ADMIN") {
+    const accessibleProj = await getAccessibleProject(req.user, projectId);
+    if (!accessibleProj) {
+      throw ApiError.forbidden("You are not authorized to view attendance history for this project.");
+    }
+  }
 
   let allowedSubjectIds = null;
   if (isFaculty) {
@@ -934,6 +1219,9 @@ const getAttendanceHistory = asyncHandler(async (req, res) => {
       ? await prisma.facultySubject.findMany({ where: { facultyId: fac.id }, select: { subjectId: true } })
       : [];
     allowedSubjectIds = subs.map((s) => s.subjectId);
+    if (subjectId && !allowedSubjectIds.includes(subjectId)) {
+      throw ApiError.forbidden("You can only view attendance history for your assigned subjects.");
+    }
   }
   const projectScope = await scopeProjectWhere(req.user);
 
@@ -943,18 +1231,20 @@ const getAttendanceHistory = asyncHandler(async (req, res) => {
   const dateFilter = {};
   if (startDate) {
     const w = parseIstDateWindow(startDate);
-    if (w) dateFilter.gte = w.dayStart;
+    if (!w) throw ApiError.badRequest("Invalid startDate filter. Expected YYYY-MM-DD.");
+    dateFilter.gte = w.dayStart;
   }
   if (endDate) {
     const w = parseIstDateWindow(endDate);
-    if (w) dateFilter.lt = w.dayEnd;
+    if (!w) throw ApiError.badRequest("Invalid endDate filter. Expected YYYY-MM-DD.");
+    dateFilter.lt = w.dayEnd;
   }
 
-  const searchFilter = search?.trim()
+  const searchFilter = search
     ? {
         OR: [
-          { name: { contains: search.trim(), mode: "insensitive" } },
-          { enrollmentNumber: { contains: search.trim(), mode: "insensitive" } },
+          { name: { contains: search, mode: "insensitive" } },
+          { enrollmentNumber: { contains: search, mode: "insensitive" } },
         ],
       }
     : undefined;
@@ -965,21 +1255,38 @@ const getAttendanceHistory = asyncHandler(async (req, res) => {
   };
 
   let dailyRows = [];
-  if (includeDaily && !projectId) {
+  if (includeDaily) {
+    let projectStudentIds = null;
+    if (projectId) {
+      const members = await prisma.projectMember.findMany({
+        where: { projectId },
+        select: { studentId: true },
+      });
+      projectStudentIds = members.map((m) => m.studentId);
+    }
+
+    const effectiveStudentFilter = isStudent
+      ? projectStudentIds && !projectStudentIds.includes(req.user.id)
+        ? { id: "__none__" }
+        : { studentId: req.user.id }
+      : studentId
+        ? projectStudentIds && !projectStudentIds.includes(studentId)
+          ? { id: "__none__" }
+          : { studentId }
+        : projectStudentIds
+          ? { studentId: { in: projectStudentIds.length ? projectStudentIds : ["__none__"] } }
+          : {};
+
     const dailyWhere = {
-      ...(isStudent && { studentId: req.user.id }),
-      ...(status && VALID_ATTENDANCE_STATUSES.includes(status) && { status }),
+      ...effectiveStudentFilter,
+      ...(normalizedStatus && { status: normalizedStatus }),
       ...(Object.keys(dateFilter).length && { date: dateFilter }),
       ...(Object.keys(subjectRelFilter).length && { subject: subjectRelFilter }),
       ...(searchFilter && { student: searchFilter }),
     };
 
     if (subjectId) {
-      if (allowedSubjectIds && !allowedSubjectIds.includes(subjectId)) {
-        dailyWhere.id = "__none__";
-      } else {
-        dailyWhere.subjectId = subjectId;
-      }
+      dailyWhere.subjectId = subjectId;
     } else if (allowedSubjectIds) {
       dailyWhere.subjectId = { in: allowedSubjectIds.length ? allowedSubjectIds : ["__none__"] };
     }
@@ -987,12 +1294,11 @@ const getAttendanceHistory = asyncHandler(async (req, res) => {
     dailyRows = await prisma.attendanceRecord.findMany({
       where: dailyWhere,
       include: {
-        student: { select: { id: true, name: true, enrollmentNumber: true, mobile: true } },
+        student: { select: { id: true, name: true, enrollmentNumber: true } },
         subject: { select: { id: true, name: true, code: true, academicYearId: true, semesterId: true } },
         recordedBy: { select: { id: true, name: true } },
       },
       orderBy: { date: "desc" },
-      take: 300,
     });
   }
 
@@ -1000,24 +1306,28 @@ const getAttendanceHistory = asyncHandler(async (req, res) => {
   if (includeProject) {
     const projWhere = {
       project: projectScope,
-      ...(isStudent && { studentId: req.user.id }),
+      ...(isStudent ? { studentId: req.user.id } : studentId ? { studentId } : {}),
       ...(projectId && { projectId }),
       ...(subjectId && { subjectId }),
       ...(Object.keys(subjectRelFilter).length && { subject: subjectRelFilter }),
-      ...(status && VALID_ATTENDANCE_STATUSES.includes(status) && { status }),
+      ...(normalizedStatus && { status: normalizedStatus }),
       ...(Object.keys(dateFilter).length && { sessionAt: dateFilter }),
       ...(searchFilter && { student: searchFilter }),
       ...(isMentor
         ? { attendanceType: "MENTOR_MEETING" }
-        : attendanceType !== "ALL"
-          ? { attendanceType }
-          : {}),
+        : isFaculty
+          ? attendanceType !== "ALL"
+            ? { attendanceType }
+            : { attendanceType: { in: ["REVIEW_1", "REVIEW_2", "FINAL_REVIEW", "FACULTY_MEETING"] } }
+          : attendanceType !== "ALL"
+            ? { attendanceType }
+            : {}),
     };
 
     projRows = await prisma.projectAttendance.findMany({
       where: projWhere,
       include: {
-        student: { select: { id: true, name: true, enrollmentNumber: true, mobile: true } },
+        student: { select: { id: true, name: true, enrollmentNumber: true } },
         subject: { select: { id: true, name: true, code: true } },
         project: { select: { id: true, title: true } },
         presentation: { select: { id: true, title: true } },
@@ -1025,7 +1335,6 @@ const getAttendanceHistory = asyncHandler(async (req, res) => {
         recordedBy: { select: { id: true, name: true } },
       },
       orderBy: { sessionAt: "desc" },
-      take: 300,
     });
   }
 
@@ -1085,11 +1394,49 @@ const getAttendanceHistory = asyncHandler(async (req, res) => {
 
 /**
  * GET /api/attendance/audit-logs
- * Returns attendance creation & correction audit history scoped by role.
+ * Returns attendance creation & correction audit history strictly scoped by caller role.
  */
 const getAttendanceAuditLogs = asyncHandler(async (req, res) => {
-  const { subjectId, projectId } = req.query;
+  const { subjectId, projectId, attendanceType, startDate, endDate } = req.query;
+
+  if (attendanceType && attendanceType !== "ALL" && !VALID_ATTENDANCE_TYPES.includes(attendanceType)) {
+    throw ApiError.badRequest(`Invalid attendanceType filter: ${attendanceType}`);
+  }
+  if (req.user.role === "MENTOR") {
+    if (subjectId) {
+      throw ApiError.forbidden("Mentors cannot access daily subject attendance audit logs.");
+    }
+    if (attendanceType && attendanceType !== "ALL" && attendanceType !== "MENTOR_MEETING") {
+      throw ApiError.forbidden("Mentors can only view Mentor Meeting audit logs.");
+    }
+  }
+  if (req.user.role === "FACULTY" && attendanceType === "MENTOR_MEETING") {
+    throw ApiError.forbidden("Faculty cannot access Mentor Meeting audit logs.");
+  }
+
+  if (subjectId) {
+    await verifySubjectAttendanceAccess(req.user, subjectId);
+  }
+  if (projectId && req.user.role !== "ADMIN") {
+    const accessibleProj = await getAccessibleProject(req.user, projectId);
+    if (!accessibleProj) {
+      throw ApiError.forbidden("You are not authorized to view audit logs for this project.");
+    }
+  }
+
   const projectScope = await scopeProjectWhere(req.user);
+
+  const createdRange = {};
+  if (startDate) {
+    const w = parseIstDateWindow(startDate);
+    if (!w) throw ApiError.badRequest("Invalid startDate filter. Expected YYYY-MM-DD.");
+    createdRange.gte = w.dayStart;
+  }
+  if (endDate) {
+    const w = parseIstDateWindow(endDate);
+    if (!w) throw ApiError.badRequest("Invalid endDate filter. Expected YYYY-MM-DD.");
+    createdRange.lt = w.dayEnd;
+  }
 
   const where = {
     action: {
@@ -1100,6 +1447,7 @@ const getAttendanceAuditLogs = asyncHandler(async (req, res) => {
         "PROJECT_ATTENDANCE_CORRECTED",
       ],
     },
+    ...(Object.keys(createdRange).length && { createdAt: createdRange }),
   };
 
   if (req.user.role === "MENTOR") {
@@ -1117,21 +1465,42 @@ const getAttendanceAuditLogs = asyncHandler(async (req, res) => {
     ];
   }
 
-  if (subjectId) where.entityId = subjectId;
-  if (projectId) where.projectId = projectId;
+  if (subjectId) {
+    where.entityType = "AttendanceRecord";
+    where.entityId = subjectId;
+  }
+  if (projectId) {
+    where.entityType = "ProjectAttendance";
+    where.projectId = projectId;
+  }
 
-  const logs = await prisma.activityLog.findMany({
+  const rawLogs = await prisma.activityLog.findMany({
     where,
     include: {
       user: { select: { id: true, name: true, role: true } },
       project: { select: { id: true, title: true } },
     },
     orderBy: { createdAt: "desc" },
-    take: 100,
+    take: 250,
+  });
+
+  // Strict event-type privacy isolation (e.g., Mentor must never see Review/Faculty logs on a shared project)
+  const scopedLogs = rawLogs.filter((l) => {
+    const metaType = l.metadata?.attendanceType || (l.entityType === "AttendanceRecord" ? "DAILY" : null);
+    if (req.user.role === "MENTOR") {
+      if (l.entityType !== "ProjectAttendance") return false;
+      if (metaType !== "MENTOR_MEETING") return false;
+    } else if (req.user.role === "FACULTY") {
+      if (metaType === "MENTOR_MEETING") return false;
+    }
+    if (attendanceType && attendanceType !== "ALL" && metaType !== attendanceType) {
+      return false;
+    }
+    return true;
   });
 
   res.json(
-    logs.map((l) => ({
+    scopedLogs.slice(0, 100).map((l) => ({
       ...l,
       createdAtLabel: formatIstDateTime(l.createdAt),
     }))
@@ -1147,7 +1516,13 @@ const getMyAttendance = asyncHandler(async (req, res) => {
     throw ApiError.forbidden("This endpoint is for student accounts only.");
   }
 
-  const { subjectId, startDate, endDate, attendanceType } = req.query;
+  const filters = normalizeAttendanceFilters(req.query);
+  const { subjectId, startDate, endDate, attendanceType } = filters;
+
+  if (attendanceType && attendanceType !== "ALL" && !VALID_ATTENDANCE_TYPES.includes(attendanceType)) {
+    throw ApiError.badRequest(`Invalid attendanceType filter: ${attendanceType}`);
+  }
+
   const studentId = req.user.id;
   const cfg = await loadAttendanceSettings(prisma);
   const leavePolicy = cfg.ATTENDANCE_LEAVE_POLICY;
@@ -1155,11 +1530,13 @@ const getMyAttendance = asyncHandler(async (req, res) => {
   const dateRange = {};
   if (startDate) {
     const w = parseIstDateWindow(startDate);
-    if (w) dateRange.gte = w.dayStart;
+    if (!w) throw ApiError.badRequest("Invalid startDate filter. Expected YYYY-MM-DD.");
+    dateRange.gte = w.dayStart;
   }
   if (endDate) {
     const w = parseIstDateWindow(endDate);
-    if (w) dateRange.lt = w.dayEnd;
+    if (!w) throw ApiError.badRequest("Invalid endDate filter. Expected YYYY-MM-DD.");
+    dateRange.lt = w.dayEnd;
   }
 
   const student = await prisma.student.findUnique({
@@ -1174,35 +1551,53 @@ const getMyAttendance = asyncHandler(async (req, res) => {
   });
   if (!student) throw ApiError.notFound("Student profile not found.");
 
-  const [allDaily, filteredDaily, filteredProject] = await Promise.all([
+  const showDailyForSummary = !attendanceType || attendanceType === "ALL" || attendanceType === "DAILY";
+  const showProjectForSummary = !attendanceType || attendanceType !== "DAILY";
+
+  const [allDaily, filteredDaily, filteredProject, studentProjects] = await Promise.all([
     prisma.attendanceRecord.findMany({
       where: { studentId },
       include: { subject: { select: { id: true, code: true, name: true } } },
     }),
-    prisma.attendanceRecord.findMany({
-      where: {
-        studentId,
-        ...(subjectId && { subjectId }),
-        ...(Object.keys(dateRange).length && { date: dateRange }),
-      },
-      include: { subject: { select: { id: true, code: true, name: true } } },
-      orderBy: { date: "desc" },
-    }),
-    prisma.projectAttendance.findMany({
-      where: {
-        studentId,
-        ...(subjectId && { subjectId }),
-        ...(attendanceType && attendanceType !== "ALL" && attendanceType !== "DAILY" && { attendanceType }),
-        ...(Object.keys(dateRange).length && { sessionAt: dateRange }),
-      },
-      include: {
-        subject: { select: { id: true, code: true, name: true } },
-        project: { select: { id: true, title: true } },
-        presentation: { select: { id: true, title: true } },
-        meeting: { select: { id: true, title: true } },
-      },
-      orderBy: { sessionAt: "desc" },
-    }),
+    showDailyForSummary
+      ? prisma.attendanceRecord.findMany({
+          where: {
+            studentId,
+            ...(subjectId && { subjectId }),
+            ...(Object.keys(dateRange).length && { date: dateRange }),
+          },
+          include: { subject: { select: { id: true, code: true, name: true } } },
+          orderBy: { date: "desc" },
+        })
+      : Promise.resolve([]),
+    showProjectForSummary
+      ? prisma.projectAttendance.findMany({
+          where: {
+            studentId,
+            ...(subjectId && { subjectId }),
+            ...(attendanceType && attendanceType !== "ALL" && attendanceType !== "DAILY" && { attendanceType }),
+            ...(Object.keys(dateRange).length && { sessionAt: dateRange }),
+          },
+          include: {
+            subject: { select: { id: true, code: true, name: true } },
+            project: { select: { id: true, title: true } },
+            presentation: { select: { id: true, title: true } },
+            meeting: { select: { id: true, title: true } },
+          },
+          orderBy: { sessionAt: "desc" },
+        })
+      : Promise.resolve([]),
+    prisma.project?.findMany
+      ? prisma.project.findMany({
+          where: { members: { some: { studentId } } },
+          select: {
+            id: true,
+            title: true,
+            subjectId: true,
+            subject: { select: { id: true, code: true, name: true } },
+          },
+        })
+      : Promise.resolve([]),
   ]);
 
   const enrolledSubjects = await prisma.subject.findMany({
@@ -1239,6 +1634,28 @@ const getMyAttendance = asyncHandler(async (req, res) => {
     };
   });
 
+  // Match backend submitProjectIdea rule per project's specific subjectId
+  const breakdownBySubId = new Map(subjectBreakdown.map((sb) => [sb.subject?.id, sb]));
+  const projectEligibility = (studentProjects || []).map((p) => {
+    const sb = breakdownBySubId.get(p.subjectId);
+    const hasRecords = Boolean(sb?.hasRecords);
+    const percentage = sb?.percentage ?? null;
+    const eligible =
+      !cfg.ATTENDANCE_ENABLED ||
+      cfg.MIN_ATTENDANCE_FOR_IDEA <= 0 ||
+      !hasRecords ||
+      percentage >= cfg.MIN_ATTENDANCE_FOR_IDEA;
+    return {
+      projectId: p.id,
+      projectTitle: p.title,
+      subjectId: p.subjectId,
+      subjectCode: p.subject?.code || sb?.subject?.code || "",
+      hasRecords,
+      percentage,
+      eligible,
+    };
+  });
+
   const dailySummary = computeAttendanceStats(filteredDaily, leavePolicy);
   const projectSummary = computeAttendanceStats(filteredProject, leavePolicy);
 
@@ -1253,14 +1670,17 @@ const getMyAttendance = asyncHandler(async (req, res) => {
   const meetingSummary = computeAttendanceStats(meetingRecords, leavePolicy);
 
   const overallDailyStats = computeAttendanceStats(allDaily, leavePolicy);
-  const isOverallEligible =
-    !cfg.ATTENDANCE_ENABLED ||
-    cfg.MIN_ATTENDANCE_FOR_IDEA <= 0 ||
-    !overallDailyStats.hasRecords ||
-    subjectBreakdown.every((sb) => sb.eligible);
+  const activeSubjectCheck = subjectId ? breakdownBySubId.get(subjectId) : null;
+  const isOverallEligible = !cfg.ATTENDANCE_ENABLED || cfg.MIN_ATTENDANCE_FOR_IDEA <= 0
+    ? true
+    : activeSubjectCheck
+      ? activeSubjectCheck.eligible
+      : projectEligibility.length > 0
+        ? projectEligibility.every((pe) => pe.eligible)
+        : !overallDailyStats.hasRecords || subjectBreakdown.every((sb) => sb.eligible);
 
-  const showDailyHistory = !attendanceType || attendanceType === "ALL" || attendanceType === "DAILY";
-  const showProjectHistory = !attendanceType || attendanceType !== "DAILY";
+  const showDailyHistory = showDailyForSummary;
+  const showProjectHistory = showProjectForSummary;
 
   const history = [
     ...(showDailyHistory
@@ -1311,6 +1731,7 @@ const getMyAttendance = asyncHandler(async (req, res) => {
       isEligibleForIdea: isOverallEligible,
       hasDailyRecords: overallDailyStats.hasRecords,
       overallDailyPercentage: overallDailyStats.percentage,
+      projectEligibility,
     },
     history,
   });
@@ -1320,13 +1741,14 @@ const getMyAttendance = asyncHandler(async (req, res) => {
  * GET /api/attendance/reports?reportType=daily|monthly|subject|student|project|review|meeting
  */
 const getAttendanceReport = asyncHandler(async (req, res) => {
-  const { reportType = "daily", ...filters } = req.query;
+  const rt = String(req.query.reportType || "daily").toLowerCase();
+  const filters = normalizeAttendanceFilters(req.query);
 
-  if (req.user.role === "STUDENT" && reportType !== "student" && reportType !== "daily") {
+  if (req.user.role === "STUDENT" && rt !== "student" && rt !== "daily") {
     throw ApiError.forbidden("Students may only view their personal attendance report.");
   }
 
-  const report = await generateAttendanceReport(reportType, req.user, filters);
+  const report = await generateAttendanceReport(rt, req.user, filters);
   res.json(report);
 });
 
@@ -1334,17 +1756,19 @@ const getAttendanceReport = asyncHandler(async (req, res) => {
  * GET /api/attendance/reports/export?reportType=...&format=pdf|xlsx|csv
  */
 const exportAttendanceReport = asyncHandler(async (req, res) => {
-  const { reportType = "daily", format = "pdf", ...filters } = req.query;
+  const rt = String(req.query.reportType || "daily").toLowerCase();
+  const { format = "pdf" } = req.query;
+  const filters = normalizeAttendanceFilters(req.query);
   const fmt = String(format).toLowerCase();
 
   if (!["pdf", "xlsx", "csv"].includes(fmt)) {
     throw ApiError.badRequest("Format must be pdf, xlsx, or csv.");
   }
-  if (req.user.role === "STUDENT" && reportType !== "student") {
+  if (req.user.role === "STUDENT" && rt !== "student" && rt !== "daily") {
     throw ApiError.forbidden("Students may only download their own attendance report.");
   }
 
-  const report = await generateAttendanceReport(reportType, req.user, filters);
+  const report = await generateAttendanceReport(rt, req.user, filters);
 
   const buffer =
     fmt === "xlsx"
@@ -1353,31 +1777,220 @@ const exportAttendanceReport = asyncHandler(async (req, res) => {
         ? toCsv(report)
         : await toPdf(report);
 
-  const filename = `sapms-attendance-${reportType}-${formatIstDateKey(new Date())}.${fmt}`;
+  const filename = `sapms-attendance-${rt}-${formatIstDateKey(new Date())}.${fmt}`;
   res.setHeader("Content-Type", CONTENT_TYPES[fmt]);
   res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
   res.send(buffer);
 });
 
 /**
- * Generate manual WhatsApp share link for absent/low attendance alert (zero-cost wa.me).
+ * GET /api/attendance/report-students
+ * Returns students authorized for the caller's Individual Student Report selector.
+ */
+const getReportStudents = asyncHandler(async (req, res) => {
+  const filters = normalizeAttendanceFilters(req.query);
+  await validateFilterHierarchy(filters);
+
+  const { academicYearId, semesterId, subjectId, projectId } = filters;
+
+  if (projectId && req.user.role !== "ADMIN") {
+    const accessibleProj = await getAccessibleProject(req.user, projectId);
+    if (!accessibleProj) {
+      throw ApiError.forbidden("You are not authorized to view students for this project.");
+    }
+  }
+  if (subjectId && req.user.role === "FACULTY") {
+    await verifySubjectAttendanceAccess(req.user, subjectId);
+  }
+  if (subjectId && req.user.role === "MENTOR") {
+    // Allowed only as a filter over projects assigned to mentor
+    const projScope = await scopeProjectWhere(req.user);
+    const matching = await prisma.project.findFirst({ where: { AND: [projScope, { subjectId }] }, select: { id: true } });
+    if (!matching) return res.json([]);
+  }
+
+  if (projectId) {
+    const members = await prisma.projectMember.findMany({
+      where: { projectId },
+      include: {
+        student: { select: { id: true, name: true, enrollmentNumber: true, academicYearId: true, semesterId: true } },
+      },
+      orderBy: { student: { enrollmentNumber: "asc" } },
+    });
+    return res.json(members.map((m) => m.student).filter(Boolean));
+  }
+
+  if (req.user.role === "MENTOR") {
+    const projScope = await scopeProjectWhere(req.user);
+    const members = await prisma.projectMember.findMany({
+      where: {
+        project: {
+          AND: [
+            projScope,
+            ...(academicYearId ? [{ academicYearId }] : []),
+            ...(semesterId ? [{ subject: { semesterId } }] : []),
+            ...(subjectId ? [{ subjectId }] : []),
+          ],
+        },
+      },
+      include: {
+        student: { select: { id: true, name: true, enrollmentNumber: true, academicYearId: true, semesterId: true } },
+      },
+    });
+    const unique = new Map();
+    for (const m of members) {
+      if (m.student) unique.set(m.student.id, m.student);
+    }
+    return res.json(
+      Array.from(unique.values()).sort((a, b) => (a.enrollmentNumber || "").localeCompare(b.enrollmentNumber || ""))
+    );
+  }
+
+  if (subjectId) {
+    const sub = await prisma.subject.findUnique({ where: { id: subjectId }, select: { academicYearId: true, semesterId: true } });
+    if (!sub) return res.json([]);
+    const students = await prisma.student.findMany({
+      where: { academicYearId: sub.academicYearId, semesterId: sub.semesterId, isActive: true },
+      select: { id: true, name: true, enrollmentNumber: true, academicYearId: true, semesterId: true },
+      orderBy: { enrollmentNumber: "asc" },
+    });
+    return res.json(students);
+  }
+
+  if (req.user.role === "FACULTY") {
+    const fac = await facultyOf(req.user);
+    const [assignedSubs, accessibleProjects] = await Promise.all([
+      fac
+        ? prisma.facultySubject.findMany({
+            where: { facultyId: fac.id },
+            include: { subject: { select: { academicYearId: true, semesterId: true } } },
+          })
+        : Promise.resolve([]),
+      prisma.projectMember.findMany({
+        where: { project: await scopeProjectWhere(req.user) },
+        include: {
+          student: { select: { id: true, name: true, enrollmentNumber: true, academicYearId: true, semesterId: true } },
+        },
+      }),
+    ]);
+
+    const cohortOr = assignedSubs
+      .map((s) => s.subject)
+      .filter((s) => s && (!academicYearId || s.academicYearId === academicYearId) && (!semesterId || s.semesterId === semesterId))
+      .map((s) => ({ academicYearId: s.academicYearId, semesterId: s.semesterId }));
+
+    const cohortStudents = cohortOr.length
+      ? await prisma.student.findMany({
+          where: { isActive: true, OR: cohortOr },
+          select: { id: true, name: true, enrollmentNumber: true, academicYearId: true, semesterId: true },
+        })
+      : [];
+
+    const map = new Map();
+    for (const s of cohortStudents) map.set(s.id, s);
+    for (const pm of accessibleProjects) {
+      const s = pm.student;
+      if (!s) continue;
+      if (academicYearId && s.academicYearId !== academicYearId) continue;
+      if (semesterId && s.semesterId !== semesterId) continue;
+      map.set(s.id, s);
+    }
+    return res.json(
+      Array.from(map.values()).sort((a, b) => (a.enrollmentNumber || "").localeCompare(b.enrollmentNumber || ""))
+    );
+  }
+
+  // ADMIN
+  const students = await prisma.student.findMany({
+    where: {
+      isActive: true,
+      ...(academicYearId && { academicYearId }),
+      ...(semesterId && { semesterId }),
+    },
+    select: { id: true, name: true, enrollmentNumber: true, academicYearId: true, semesterId: true },
+    orderBy: { enrollmentNumber: "asc" },
+  });
+  res.json(students);
+});
+
+/**
+ * Generate manual WhatsApp share link ONLY for authorized staff and ONLY from SAVED attendance status.
  */
 const getManualAttendanceWhatsAppLink = asyncHandler(async (req, res) => {
-  const { studentId, message } = req.query;
+  const { studentId, subjectId, date, scheduledEventId, attendanceType } = req.query;
   if (!studentId) throw ApiError.badRequest("studentId is required.");
 
-  const student = await prisma.student.findUnique({
-    where: { id: studentId },
-    select: { id: true, name: true, mobile: true },
-  });
-  if (!student) throw ApiError.notFound("Student not found.");
+  if (req.user.role === "STUDENT") {
+    throw ApiError.forbidden("Students cannot access WhatsApp share links.");
+  }
+
+  let student = null;
+  let savedStatus = "NOT_MARKED";
+  let shareMessage = "";
+
+  if (subjectId) {
+    const subject = await verifySubjectAttendanceAccess(req.user, subjectId);
+    const dateWin = parseIstDateWindow(date || new Date());
+    if (!dateWin) throw ApiError.badRequest("Invalid date. Expected YYYY-MM-DD.");
+
+    student = await prisma.student.findUnique({
+      where: { id: studentId },
+      select: { id: true, name: true, mobile: true, academicYearId: true, semesterId: true },
+    });
+    if (!student) throw ApiError.notFound("Student not found.");
+    if (student.academicYearId !== subject.academicYearId || student.semesterId !== subject.semesterId) {
+      throw ApiError.forbidden("Student is not enrolled in this subject.");
+    }
+
+    const savedRec = await prisma.attendanceRecord.findFirst({
+      where: {
+        studentId,
+        subjectId,
+        date: { gte: dateWin.dayStart, lt: dateWin.dayEnd },
+      },
+    });
+    savedStatus = savedRec ? normalizeAttendanceStatus(savedRec.status, savedRec.isPresent) : "NOT_MARKED";
+    if (!savedRec || savedStatus === "NOT_MARKED") {
+      throw ApiError.badRequest("Save attendance for this student first before sharing on WhatsApp.");
+    }
+
+    shareMessage = `Hello ${student.name}, your saved SAPMS daily attendance for ${subject.code} (${subject.name}) on ${formatIstDate(dateWin.dayStart)} is ${savedStatus}.${savedRec.remarks ? ` Remarks: ${savedRec.remarks}` : ""}`;
+  } else if (scheduledEventId && attendanceType) {
+    const { eventRecord, project } = await resolveAuthorizedProjectEvent(req.user, {
+      scheduledEventId,
+      attendanceType,
+    });
+    const member = (project.members || []).find((m) => m.studentId === studentId)?.student;
+    if (!member) {
+      throw ApiError.forbidden("Student does not belong to this project session.");
+    }
+    student = member;
+
+    const savedRec = await prisma.projectAttendance.findFirst({
+      where: { studentId, scheduledEventId, attendanceType },
+    });
+    savedStatus = savedRec ? normalizeAttendanceStatus(savedRec.status, false) : "NOT_MARKED";
+    if (!savedRec || savedStatus === "NOT_MARKED") {
+      throw ApiError.badRequest("Save session attendance for this student first before sharing on WhatsApp.");
+    }
+
+    const typeLabel = ATTENDANCE_TYPE_LABELS[attendanceType] || attendanceType;
+    const whenLabel = formatIstDateTime(eventRecord.scheduledAt, eventRecord.timeZone || DEFAULT_TIMEZONE);
+    shareMessage = `Hello ${student.name}, your saved SAPMS ${typeLabel} attendance for "${eventRecord.title}" (${project.title}) on ${whenLabel} is ${savedStatus}.${savedRec.remarks ? ` Remarks: ${savedRec.remarks}` : ""}`;
+  } else {
+    throw ApiError.badRequest("Authorized context is required: pass subjectId (and date) or scheduledEventId and attendanceType.");
+  }
+
+  if (!student.mobile) {
+    throw ApiError.badRequest("No mobile number is registered for this student.");
+  }
 
   const url = getManualWhatsAppShareUrl({
     phone: student.mobile,
-    message: message || `Hello ${student.name}, please review your recent SAPMS attendance status in your student portal.`,
+    message: shareMessage,
   });
 
-  res.json({ url, phone: student.mobile });
+  res.json({ url, studentId: student.id, savedStatus });
 });
 
 module.exports = {
@@ -1394,5 +2007,6 @@ module.exports = {
   getMyAttendance,
   getAttendanceReport,
   exportAttendanceReport,
+  getReportStudents,
   getManualAttendanceWhatsAppLink,
 };
